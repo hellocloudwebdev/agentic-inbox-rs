@@ -29,6 +29,8 @@ pub mod llm;
 pub mod mcp;
 pub mod observability;
 pub mod pipeline;
+#[cfg(feature = "server")]
+pub mod runtime;
 pub mod secrets;
 pub mod security;
 pub mod storage;

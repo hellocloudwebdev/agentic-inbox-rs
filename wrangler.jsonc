@@ -1,0 +1,52 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agentic-inbox-rs",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-20",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "containers": [
+    {
+      "class_name": "AgenticInboxContainer",
+      "scheduling_policy": "default",
+      "image": "./Dockerfile",
+      "instance_type": "basic",
+      "max_instances": 1,
+      "observability": {
+        "enabled": true
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AGENTIC_INBOX",
+        "class_name": "AgenticInboxContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "AgenticInboxContainer"
+      ]
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/15 * * * *"
+    ]
+  },
+  "vars": {
+    "PORT": "8080",
+    "ZOHO_SMTP_PORT": "587",
+    "DOMAINS": "",
+    "EMAIL_ADDRESSES": "",
+    "CORS_ALLOWED_ORIGINS": ""
+  }
+}

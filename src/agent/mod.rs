@@ -13,8 +13,8 @@ pub use runner::{
     ToolOutcome,
 };
 pub use skills::{
-    append_skill_prompt, enabled_skills, find_resource, find_skill, load_skills, upsert_skill,
-    SkillInput, SKILLS_SETTING_KEY,
+    append_skill_prompt, enabled_skills, find_resource, find_skill, load_skills, try_load_skills,
+    upsert_skill, SkillInput, SKILLS_SETTING_KEY,
 };
 pub use tools::{
     EmailTool, MailTransport, OutgoingMail, RecordingMailer, Tool, ToolContext, ToolKind,

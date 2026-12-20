@@ -26,6 +26,7 @@ pub enum Capability {
     SendNewEmail,
     SendReply,
     OrganizeMail,
+    DeleteEmail,
     ManageDraft,
     ManageSkills,
 }
@@ -42,6 +43,7 @@ impl Capability {
             Self::SendNewEmail => "send_email",
             Self::SendReply => "send_reply",
             Self::OrganizeMail => "organize_mail",
+            Self::DeleteEmail => "delete_email",
             Self::ManageDraft => "manage_draft",
             Self::ManageSkills => "manage_skills",
         }
@@ -50,12 +52,38 @@ impl Capability {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
-    Chat { mailbox_id: String },
-    Mcp { mailbox_id: String, key_id: String },
-    Inbound { mailbox_id: String },
+    Chat {
+        mailbox_id: String,
+    },
+    Mcp {
+        mailbox_id: String,
+        key_id: String,
+        authorized_mailboxes: Vec<String>,
+    },
+    Inbound {
+        mailbox_id: String,
+    },
 }
 
 impl Caller {
+    pub fn mcp(
+        mailbox_id: impl Into<String>,
+        key_id: impl Into<String>,
+        authorized_mailboxes: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mailbox_id = mailbox_id.into();
+        let authorized_mailboxes = authorized_mailboxes
+            .into_iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        Self::Mcp {
+            mailbox_id,
+            key_id: key_id.into(),
+            authorized_mailboxes,
+        }
+    }
+
     pub fn mailbox_id(&self) -> &str {
         match self {
             Self::Chat { mailbox_id }
@@ -90,15 +118,21 @@ impl PolicyEngine {
         settings: &EmailAutomationSettings,
     ) -> Result<()> {
         let allowed = match capability {
-            Capability::ListMailboxes
-            | Capability::ListEmails
+            Capability::ListEmails
             | Capability::ReadEmail
             | Capability::SearchEmails
             | Capability::CountEmails
-            | Capability::DraftEmail
-            | Capability::OrganizeMail
-            | Capability::ManageDraft
-            | Capability::ManageSkills => true,
+            | Capability::DraftEmail => true,
+
+            // Inbound automation operates strictly inside one message's scope:
+            // never enumerate mailboxes, delete/move mail, edit/discard drafts,
+            // or read/modify skills.
+            Capability::ListMailboxes => !matches!(caller, Caller::Inbound { .. }),
+            Capability::OrganizeMail | Capability::DeleteEmail | Capability::ManageDraft => {
+                !matches!(caller, Caller::Inbound { .. })
+            }
+            // Match upstream: skills are operator chat-only, never inbound or MCP.
+            Capability::ManageSkills => matches!(caller, Caller::Chat { .. }),
 
             Capability::SendNewEmail => match caller {
                 Caller::Chat { .. } => settings.allow_chat_send_new_emails,
@@ -135,8 +169,9 @@ mod tests {
         match label {
             "chat" => Caller::Chat { mailbox_id },
             "mcp" => Caller::Mcp {
-                mailbox_id,
+                mailbox_id: mailbox_id.clone(),
                 key_id: "key".into(),
+                authorized_mailboxes: vec![mailbox_id],
             },
             _ => Caller::Inbound { mailbox_id },
         }

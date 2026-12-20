@@ -117,11 +117,21 @@ pub fn unix_to_rfc3339(secs: i64) -> String {
     )
 }
 
-/// Parse the UTC timestamps produced by [`unix_to_rfc3339`]. Returns `None` for
-/// legacy or malformed dates so callers can skip them rather than misclassify.
+/// Parse RFC 3339 timestamps with explicit `Z` or `±HH:MM` UTC offsets and
+/// optional fractional seconds. Rejects invalid calendar dates, leap-second
+/// overflow, and missing/malformed timezone suffixes.
 pub fn parse_rfc3339_secs(value: &str) -> Option<i64> {
     let value = value.trim();
-    if value.len() < 20 {
+    if value.len() < 20 || !value.is_ascii() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
     let year: i64 = value.get(0..4)?.parse().ok()?;
@@ -130,23 +140,44 @@ pub fn parse_rfc3339_secs(value: &str) -> Option<i64> {
     let hour: i64 = value.get(11..13)?.parse().ok()?;
     let minute: i64 = value.get(14..16)?.parse().ok()?;
     let second: i64 = value.get(17..19)?.parse().ok()?;
-    if value.as_bytes().get(4)? != &b'-'
-        || value.as_bytes().get(7)? != &b'-'
-        || value.as_bytes().get(10)? != &b'T'
-        || value.as_bytes().get(13)? != &b':'
-        || value.as_bytes().get(16)? != &b':'
-    {
-        return None;
-    }
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 59
     {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    let mut tz = &value[19..];
+    if let Some(rest) = tz.strip_prefix('.') {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        tz = &rest[digits_len..];
+    }
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("z") {
+        0
+    } else if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) {
+        let tz_bytes = tz.as_bytes();
+        if tz_bytes[3] != b':' {
+            return None;
+        }
+        let off_h: i64 = tz.get(1..3)?.parse().ok()?;
+        let off_m: i64 = tz.get(4..6)?.parse().ok()?;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        let sign = if tz_bytes[0] == b'-' { -1 } else { 1 };
+        sign * (off_h * 3600 + off_m * 60)
+    } else {
+        return None;
+    };
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC, no date dependency).
@@ -276,13 +307,18 @@ pub trait MailboxStore: Send + Sync + std::fmt::Debug {
     async fn check_send_rate_limit(&self, mailbox_id: &str) -> Result<Option<String>>;
     async fn check_llm_rate_limit(&self, mailbox_id: &str) -> Result<Option<String>>;
     /// Idempotency guard for the inbound workflow. Returns `false` if this
-    /// email was already processed (a retry after a partial failure).
+    /// email was already claimed/processed (a retry after a partial failure).
     async fn mark_inbound_processed(
         &self,
         mailbox_id: &str,
         email_id: &str,
         outcome: &str,
     ) -> Result<bool>;
+    /// Release a prior inbound claim after a transient failure or missing email
+    /// so a retried webhook can run again.
+    async fn release_inbound_claim(&self, _mailbox_id: &str, _email_id: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -290,12 +326,33 @@ pub trait ConversationStore: Send + Sync + std::fmt::Debug {
     async fn messages(&self, conversation_id: &str) -> Result<Vec<ConversationMessage>>;
     async fn append(&self, conversation_id: &str, messages: Vec<ConversationMessage>)
         -> Result<()>;
+    /// Atomically replace a conversation transcript. Default implementation
+    /// clears then appends; real stores should override with a transaction.
+    async fn replace(
+        &self,
+        conversation_id: &str,
+        messages: Vec<ConversationMessage>,
+    ) -> Result<()> {
+        self.clear(conversation_id).await?;
+        self.append(conversation_id, messages).await
+    }
     async fn clear(&self, conversation_id: &str) -> Result<()>;
 }
 
 /// Low-volume LLM budget used by the demo and tests. Production deployments
 /// should implement this trait against their own rate-limit service.
 const LLM_LIMIT_PER_HOUR: usize = 200;
+
+fn norm_mailbox(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
+fn compare_dates(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_rfc3339_secs(a), parse_rfc3339_secs(b)) {
+        (Some(sa), Some(sb)) => sa.cmp(&sb),
+        _ => a.cmp(b),
+    }
+}
 
 #[derive(Debug, Default)]
 struct MemoryState {
@@ -304,7 +361,7 @@ struct MemoryState {
     mailbox_settings: HashMap<String, Value>,
     mailboxes: HashMap<String, MailboxSummary>,
     emails: HashMap<String, HashMap<String, Email>>,
-    processed_inbound: HashSet<String>,
+    processed_inbound: HashSet<(String, String)>,
     conversations: HashMap<String, Vec<ConversationMessage>>,
     llm_events: HashMap<String, Vec<std::time::Instant>>,
 }
@@ -336,7 +393,7 @@ impl InMemoryStore {
         let mut state = self.state.write().await;
         state
             .emails
-            .entry(email.mailbox_id.clone())
+            .entry(norm_mailbox(&email.mailbox_id))
             .or_default()
             .insert(email.id.clone(), email);
     }
@@ -346,7 +403,7 @@ impl InMemoryStore {
             .write()
             .await
             .mailbox_settings
-            .insert(mailbox_id.to_string(), value);
+            .insert(norm_mailbox(mailbox_id), value);
     }
 
     pub async fn seed_mailbox(&self, mailbox: MailboxSummary) {
@@ -354,7 +411,7 @@ impl InMemoryStore {
             .write()
             .await
             .mailboxes
-            .insert(mailbox.id.to_ascii_lowercase(), mailbox);
+            .insert(norm_mailbox(&mailbox.id), mailbox);
     }
 
     pub async fn seed_setting(&self, key: &str, value: Value) {
@@ -370,6 +427,22 @@ impl InMemoryStore {
         // less than an hour; elapsed() has no such pitfall.
         let window = std::time::Duration::from_secs(3600);
         events.retain(|t| t.elapsed() < window);
+    }
+
+    fn trim_conversation(history: &mut Vec<ConversationMessage>) {
+        if history.len() > 120 {
+            let overflow = history.len() - 120;
+            history.drain(..overflow);
+            // Keep trimming turn-atomic so an assistant/tool message is never
+            // stranded without the user message that initiated its turn.
+            if let Some(first_user) = history.iter().position(|m| m.role == "user") {
+                if first_user > 0 {
+                    history.drain(..first_user);
+                }
+            } else {
+                history.clear();
+            }
+        }
     }
 }
 
@@ -408,7 +481,7 @@ impl SettingsStore for InMemoryStore {
             .read()
             .await
             .mailbox_settings
-            .get(mailbox_id)
+            .get(&norm_mailbox(mailbox_id))
             .cloned())
     }
 }
@@ -425,10 +498,10 @@ impl MailboxStore for InMemoryStore {
         let state = self.state.read().await;
         let mut items: Vec<Email> = state
             .emails
-            .get(mailbox_id)
+            .get(&norm_mailbox(mailbox_id))
             .map(|m| m.values().filter(|e| e.folder == folder).cloned().collect())
             .unwrap_or_default();
-        items.sort_by(|a, b| b.date.cmp(&a.date));
+        items.sort_by(|a, b| compare_dates(&b.date, &a.date));
         let start = page.saturating_sub(1).saturating_mul(limit);
         Ok(items.into_iter().skip(start).take(limit).collect())
     }
@@ -440,22 +513,25 @@ impl MailboxStore for InMemoryStore {
         folder: Option<&str>,
     ) -> Result<Vec<Email>> {
         let state = self.state.read().await;
-        let needle = query.to_ascii_lowercase();
+        let needle = query.to_lowercase();
         let mut items: Vec<Email> = state
             .emails
-            .get(mailbox_id)
+            .get(&norm_mailbox(mailbox_id))
             .map(|m| {
                 m.values()
                     .filter(|e| folder.is_none_or(|f| e.folder == f))
                     .filter(|e| {
-                        e.subject.to_ascii_lowercase().contains(&needle)
-                            || e.body_html.to_ascii_lowercase().contains(&needle)
+                        let body_text = crate::pipeline::strip_html_to_text(&e.body_html);
+                        e.subject.to_lowercase().contains(&needle)
+                            || body_text.to_lowercase().contains(&needle)
+                            || e.sender.to_lowercase().contains(&needle)
+                            || e.recipient.to_lowercase().contains(&needle)
                     })
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
-        items.sort_by(|a, b| b.date.cmp(&a.date));
+        items.sort_by(|a, b| compare_dates(&b.date, &a.date));
         Ok(items)
     }
 
@@ -465,7 +541,7 @@ impl MailboxStore for InMemoryStore {
             .read()
             .await
             .emails
-            .get(mailbox_id)
+            .get(&norm_mailbox(mailbox_id))
             .map(|m| m.values().filter(|e| e.folder == folder).count())
             .unwrap_or(0))
     }
@@ -476,7 +552,7 @@ impl MailboxStore for InMemoryStore {
             .read()
             .await
             .emails
-            .get(mailbox_id)
+            .get(&norm_mailbox(mailbox_id))
             .and_then(|m| m.get(email_id))
             .cloned())
     }
@@ -487,7 +563,7 @@ impl MailboxStore for InMemoryStore {
             .read()
             .await
             .emails
-            .get(mailbox_id)
+            .get(&norm_mailbox(mailbox_id))
             .map(|m| {
                 m.values()
                     .filter(|e| e.thread_id == thread_id)
@@ -495,7 +571,7 @@ impl MailboxStore for InMemoryStore {
                     .collect()
             })
             .unwrap_or_default();
-        items.sort_by(|a, b| a.date.cmp(&b.date));
+        items.sort_by(|a, b| compare_dates(&a.date, &b.date));
         Ok(items)
     }
 
@@ -503,7 +579,7 @@ impl MailboxStore for InMemoryStore {
         let mut state = self.state.write().await;
         state
             .emails
-            .entry(mailbox_id.to_string())
+            .entry(norm_mailbox(mailbox_id))
             .or_default()
             .insert(email.id.clone(), email);
         Ok(())
@@ -518,7 +594,7 @@ impl MailboxStore for InMemoryStore {
         let mut state = self.state.write().await;
         let Some(email) = state
             .emails
-            .get_mut(mailbox_id)
+            .get_mut(&norm_mailbox(mailbox_id))
             .and_then(|m| m.get_mut(email_id))
         else {
             return Ok(None);
@@ -542,7 +618,7 @@ impl MailboxStore for InMemoryStore {
         let mut state = self.state.write().await;
         match state
             .emails
-            .get_mut(mailbox_id)
+            .get_mut(&norm_mailbox(mailbox_id))
             .and_then(|m| m.get_mut(email_id))
         {
             Some(email) => {
@@ -557,7 +633,7 @@ impl MailboxStore for InMemoryStore {
         let mut state = self.state.write().await;
         Ok(state
             .emails
-            .get_mut(mailbox_id)
+            .get_mut(&norm_mailbox(mailbox_id))
             .and_then(|m| m.remove(email_id)))
     }
 
@@ -565,13 +641,8 @@ impl MailboxStore for InMemoryStore {
         let state = self.state.read().await;
         let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         ids.extend(state.mailboxes.keys().cloned());
-        ids.extend(state.emails.keys().map(|id| id.to_ascii_lowercase()));
-        ids.extend(
-            state
-                .mailbox_settings
-                .keys()
-                .map(|id| id.to_ascii_lowercase()),
-        );
+        ids.extend(state.emails.keys().cloned());
+        ids.extend(state.mailbox_settings.keys().cloned());
         let mut items: Vec<MailboxSummary> = ids
             .into_iter()
             .map(|id| {
@@ -595,7 +666,10 @@ impl MailboxStore for InMemoryStore {
 
     async fn check_llm_rate_limit(&self, mailbox_id: &str) -> Result<Option<String>> {
         let mut state = self.state.write().await;
-        let events = state.llm_events.entry(mailbox_id.to_string()).or_default();
+        let events = state
+            .llm_events
+            .entry(norm_mailbox(mailbox_id))
+            .or_default();
         Self::prune(events);
         if events.len() >= LLM_LIMIT_PER_HOUR {
             return Ok(Some(format!(
@@ -610,11 +684,20 @@ impl MailboxStore for InMemoryStore {
         &self,
         mailbox_id: &str,
         email_id: &str,
-        outcome: &str,
+        _outcome: &str,
     ) -> Result<bool> {
         let mut state = self.state.write().await;
-        let key = format!("{mailbox_id}::{email_id}::{outcome}");
-        Ok(state.processed_inbound.insert(key))
+        Ok(state
+            .processed_inbound
+            .insert((norm_mailbox(mailbox_id), email_id.to_string())))
+    }
+
+    async fn release_inbound_claim(&self, mailbox_id: &str, email_id: &str) -> Result<()> {
+        let mut state = self.state.write().await;
+        state
+            .processed_inbound
+            .remove(&(norm_mailbox(mailbox_id), email_id.to_string()));
+        Ok(())
     }
 }
 
@@ -643,10 +726,20 @@ impl ConversationStore for InMemoryStore {
             .or_default();
         history.extend(messages);
         // Bound transcript growth like the original DO's 120-message cap.
-        if history.len() > 120 {
-            let overflow = history.len() - 120;
-            history.drain(..overflow);
-        }
+        Self::trim_conversation(history);
+        Ok(())
+    }
+
+    async fn replace(
+        &self,
+        conversation_id: &str,
+        mut messages: Vec<ConversationMessage>,
+    ) -> Result<()> {
+        Self::trim_conversation(&mut messages);
+        let mut state = self.state.write().await;
+        state
+            .conversations
+            .insert(conversation_id.to_string(), messages);
         Ok(())
     }
 
@@ -746,6 +839,13 @@ mod tests {
         assert!(parse_rfc3339_secs("not a date").is_none());
         assert!(parse_rfc3339_secs("2026-13-15T09:05:00Z").is_none());
         assert!(parse_rfc3339_secs("2026-01-15 09:05:00Z").is_none());
+        assert!(parse_rfc3339_secs("2026-02-31T00:00:00Z").is_none());
+        assert!(parse_rfc3339_secs("2026-01-15T09:05:00").is_none());
+        assert!(parse_rfc3339_secs("2026-01-15T09:05:00X").is_none());
+        assert_eq!(
+            parse_rfc3339_secs("2026-01-15T14:35:00+05:30"),
+            parse_rfc3339_secs("2026-01-15T09:05:00Z")
+        );
     }
 
     #[tokio::test]

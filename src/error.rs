@@ -73,8 +73,11 @@ pub enum Error {
     #[error("prompt injection detected: {signals:?}")]
     Injection { signals: Vec<String> },
 
-    #[error("draft verification failed: {0}")]
-    Verification(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("mail delivery outcome is ambiguous (do not retry): {0}")]
+    MailAmbiguous(String),
 
     #[error("storage error: {0}")]
     Storage(String),
@@ -108,8 +111,11 @@ impl Error {
             message: msg.into(),
         }
     }
-    pub fn permanent(msg: impl Into<String>) -> Self {
-        Self::Config(msg.into())
+    pub fn invalid_arg(msg: impl Into<String>) -> Self {
+        Self::InvalidArgument(msg.into())
+    }
+    pub fn mail_ambiguous(msg: impl Into<String>) -> Self {
+        Self::MailAmbiguous(msg.into())
     }
 }
 

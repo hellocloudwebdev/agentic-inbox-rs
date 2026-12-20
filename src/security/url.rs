@@ -18,8 +18,12 @@ use crate::error::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UrlPolicy {
-    /// Only for local development/tests. Never enable in a deployed service.
+    /// Only for local development/tests. Permits loopback (`127.0.0.0/8`, `::1`,
+    /// `localhost`) without opening private LAN or cloud metadata ranges.
     pub allow_loopback: bool,
+    /// Only for explicit private/VPC deployments. Permits RFC1918, ULA, link-local
+    /// and other special-use ranges in addition to loopback.
+    pub allow_private_networks: bool,
 }
 
 #[async_trait]
@@ -56,7 +60,8 @@ impl StaticDnsResolver {
     }
 
     pub fn with(mut self, host: impl Into<String>, ips: Vec<IpAddr>) -> Self {
-        self.entries.insert(host.into(), ips);
+        let key = host.into().trim_end_matches('.').to_ascii_lowercase();
+        self.entries.insert(key, ips);
         self
     }
 }
@@ -64,7 +69,8 @@ impl StaticDnsResolver {
 #[async_trait]
 impl DnsResolver for StaticDnsResolver {
     async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
-        Ok(self.entries.get(host).cloned().unwrap_or_default())
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        Ok(self.entries.get(&key).cloned().unwrap_or_default())
     }
 }
 
@@ -100,8 +106,21 @@ fn is_special_ipv6(ip: Ipv6Addr) -> bool {
     {
         return true;
     }
+    // Discard-only 0100::/64, Teredo 2001::/32, 6to4 2002::/16,
+    // NAT64 64:ff9b::/96 and 64:ff9b:1::/48, and deprecated site-local fec0::/10.
+    if (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0)
+        || segments[0] == 0x2002
+        || (segments[0] == 0x0064
+            && segments[1] == 0xff9b
+            && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+                || segments[2] == 0x0001))
+        || (segments[0] & 0xffc0) == 0xfec0
+    {
+        return true;
+    }
     // Unique local addresses fc00::/7.
-    let first = ip.segments()[0] >> 8;
+    let first = segments[0] >> 8;
     if (0xfc..=0xfd).contains(&first) {
         return true;
     }
@@ -119,13 +138,25 @@ pub fn is_special_address(ip: IpAddr) -> bool {
     }
 }
 
-/// Validate and normalise a provider base URL (no trailing slash).
-pub async fn validate_provider_url(
+fn is_allowed_ip(ip: IpAddr, policy: &UrlPolicy) -> bool {
+    if !is_special_address(ip) {
+        return true;
+    }
+    if policy.allow_private_networks {
+        return true;
+    }
+    policy.allow_loopback && ip.is_loopback()
+}
+
+/// Validate, resolve and normalise a provider base URL (no trailing slash).
+/// Returns the resolved addresses so callers can pin them on the HTTP client
+/// and prevent DNS-rebinding TOCTOU windows.
+pub async fn validate_and_resolve_provider_url(
     input: &str,
     policy: &UrlPolicy,
     resolver: &dyn DnsResolver,
-) -> Result<Url> {
-    let url = Url::parse(input)
+) -> Result<(Url, Vec<IpAddr>)> {
+    let mut url = Url::parse(input)
         .map_err(|e| Error::UnsafeUrl(format!("unparseable provider URL: {e}")))?;
 
     if url.scheme() != "https" {
@@ -141,6 +172,11 @@ pub async fn validate_provider_url(
             "provider URL must use the default HTTPS port".into(),
         ));
     }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(Error::UnsafeUrl(
+            "provider URL must not contain query parameters or fragments".into(),
+        ));
+    }
 
     let host = url
         .host_str()
@@ -150,11 +186,13 @@ pub async fn validate_provider_url(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    let canonical = stripped.trim_end_matches('.');
 
-    let local_name = stripped == "localhost"
-        || stripped.ends_with(".localhost")
-        || stripped.ends_with(".local")
-        || stripped.ends_with(".internal");
+    let is_localhost_name = canonical == "localhost" || canonical.ends_with(".localhost");
+    let is_private_name = canonical.ends_with(".local")
+        || canonical.ends_with(".internal")
+        || canonical == "metadata.goog"
+        || canonical.ends_with(".metadata.goog");
 
     let literal = stripped.parse::<IpAddr>().map_err(|_| ()).ok().or_else(|| {
         // url::Url keeps IPv6 hosts bracketed in host_str(); parse handles
@@ -162,33 +200,57 @@ pub async fn validate_provider_url(
         format!("[{stripped}]").parse::<IpAddr>().ok()
     });
 
-    if let Some(ip) = literal {
-        if is_special_address(ip) && !policy.allow_loopback {
+    let resolved_ips = if let Some(ip) = literal {
+        if !is_allowed_ip(ip, policy) {
             return Err(Error::UnsafeUrl(format!(
                 "provider host {stripped} is not public"
             )));
         }
-    } else if local_name && !policy.allow_loopback {
+        vec![ip]
+    } else if (is_private_name && !policy.allow_private_networks)
+        || (is_localhost_name && !policy.allow_loopback && !policy.allow_private_networks)
+    {
         return Err(Error::UnsafeUrl(format!(
             "provider host {stripped} is local"
         )));
     } else {
         // DNS-rebinding defence: validate every resolved address, not just the
-        // first. We deliberately do not pin the resolved IP for the connection;
-        // deployments needing that should use a fixed egress proxy.
-        let resolved = resolver.resolve(&stripped).await?;
+        // first, and return them for connection pinning.
+        let resolved = resolver.resolve(canonical).await?;
         if resolved.is_empty() {
             return Err(Error::UnsafeUrl(format!(
                 "provider host {stripped} did not resolve"
             )));
         }
-        if !policy.allow_loopback && resolved.iter().copied().any(is_special_address) {
+        if resolved
+            .iter()
+            .copied()
+            .any(|ip| !is_allowed_ip(ip, policy))
+        {
             return Err(Error::UnsafeUrl(format!(
                 "provider host {stripped} resolves to a private address"
             )));
         }
+        resolved
+    };
+
+    let trimmed_path = url.path().trim_end_matches('/').to_string();
+    if trimmed_path.is_empty() {
+        url.set_path("/");
+    } else {
+        url.set_path(&trimmed_path);
     }
 
+    Ok((url, resolved_ips))
+}
+
+/// Validate and normalise a provider base URL (no trailing slash).
+pub async fn validate_provider_url(
+    input: &str,
+    policy: &UrlPolicy,
+    resolver: &dyn DnsResolver,
+) -> Result<Url> {
+    let (url, _) = validate_and_resolve_provider_url(input, policy, resolver).await?;
     Ok(url)
 }
 
@@ -218,7 +280,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(url.as_str(), "https://api.public.example/v1/");
+        assert_eq!(url.as_str(), "https://api.public.example/v1");
     }
 
     #[tokio::test]
@@ -261,6 +323,7 @@ mod tests {
     async fn loopback_can_be_allowed_for_local_testing() {
         let policy = UrlPolicy {
             allow_loopback: true,
+            allow_private_networks: false,
         };
         assert!(
             validate_provider_url("https://127.0.0.1:8443/v1", &policy, &resolver())
@@ -272,6 +335,46 @@ mod tests {
                 .await
                 .is_ok()
         );
+        // Loopback flag must NOT open cloud metadata or private RFC1918 ranges.
+        assert!(
+            validate_provider_url("https://169.254.169.254/v1", &policy, &resolver())
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_provider_url("https://10.0.0.5/v1", &policy, &resolver())
+                .await
+                .is_err()
+        );
         assert!(is_special_address(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[tokio::test]
+    async fn rejects_special_ipv6_trailing_dots_queries_and_fragments() {
+        let r = resolver();
+        for input in [
+            "https://[64:ff9b::169.254.169.254]/v1",
+            "https://[2002:7f00:0001::]/v1",
+            "https://[2001::1]/v1",
+            "https://[100::1]/v1",
+            "https://[fec0::1]/v1",
+            "https://localhost./v1",
+            "https://service.local./v1",
+            "https://metadata.goog/v1",
+            "https://api.public.example/v1?api_key=leak",
+            "https://api.public.example/v1#frag",
+        ] {
+            assert!(
+                validate_provider_url(input, &UrlPolicy::default(), &r)
+                    .await
+                    .is_err(),
+                "expected rejection: {input}"
+            );
+        }
+        assert!(
+            validate_provider_url("https://API.PUBLIC.EXAMPLE/v1", &UrlPolicy::default(), &r)
+                .await
+                .is_ok()
+        );
     }
 }

@@ -8,12 +8,14 @@
 //! [`ApiKeyMaterial`] enum so plaintext keys can only exist in test/dev config.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
+    aead::{consts::U12, Aead, KeyInit},
+    Aes128Gcm, Aes256Gcm, AesGcm, Nonce,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+type Aes192Gcm = AesGcm<aes_gcm::aes::Aes192, U12>;
 
 /// A string that refuses to reveal itself in logs and erases its bytes on drop.
 ///
@@ -116,17 +118,25 @@ impl ApiKeyMaterial {
         }
     }
 
-    /// Resolve to the usable key. `encryption_key` may be hex (64 chars) or
-    /// base64, matching the original implementation.
+    /// Resolve to the usable key. `encryption_key` may be hex (64 chars),
+    /// standard base64, or base64url, matching the original implementation.
     pub fn resolve(&self, encryption_key: &SecretString) -> crate::error::Result<SecretString> {
         match self {
-            Self::Plaintext { key } => Ok(key.clone()),
+            Self::Plaintext { key } => {
+                if key.expose() == "[REDACTED]" {
+                    return Err(crate::error::Error::Config(
+                        "plaintext API key was redacted during serialization and must be re-supplied"
+                            .into(),
+                    ));
+                }
+                Ok(key.clone())
+            }
             Self::Encrypted { ciphertext } => decrypt_aes_gcm(ciphertext.expose(), encryption_key),
         }
     }
 }
 
-fn decode_key(secret: &str) -> crate::error::Result<Vec<u8>> {
+fn decode_key(secret: &str) -> crate::error::Result<Zeroizing<Vec<u8>>> {
     let raw = secret.trim();
     let bytes = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
         (0..raw.len())
@@ -135,12 +145,20 @@ fn decode_key(secret: &str) -> crate::error::Result<Vec<u8>> {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| crate::error::Error::Config(format!("invalid hex encryption key: {e}")))?
     } else {
+        // Match upstream `crypto.ts`: accept base64url (`-`, `_`, optional padding)
+        // as well as standard base64.
+        let mut normalized = raw.replace('-', "+").replace('_', "/");
+        let rem = normalized.len() % 4;
+        if rem != 0 {
+            normalized.extend(std::iter::repeat_n('=', 4 - rem));
+        }
         base64::engine::general_purpose::STANDARD
-            .decode(raw)
+            .decode(normalized)
             .map_err(|e| {
                 crate::error::Error::Config(format!("invalid base64 encryption key: {e}"))
             })?
     };
+    let bytes = Zeroizing::new(bytes);
     if ![16, 24, 32].contains(&bytes.len()) {
         return Err(crate::error::Error::Config(
             "encryption key must be 128, 192 or 256 bits".into(),
@@ -149,24 +167,36 @@ fn decode_key(secret: &str) -> crate::error::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encrypt a secret into the original project's wire format.
+/// Encrypt a secret into the original project's wire format (AES-128/192/256-GCM).
 pub fn encrypt_aes_gcm(
     plaintext: &str,
     encryption_key: &SecretString,
 ) -> crate::error::Result<SecretString> {
+    if plaintext.trim().is_empty() {
+        return Err(crate::error::Error::Config("API key is required".into()));
+    }
     let key = decode_key(encryption_key.expose())?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?;
     let mut iv_bytes = [0u8; 12];
     rand::Rng::fill(&mut rand::rng(), &mut iv_bytes);
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&iv_bytes), plaintext.as_bytes())
-        .map_err(|e| crate::error::Error::Config(format!("encryption failed: {e}")))?;
-    let mut combined = Vec::with_capacity(12 + ciphertext.len());
+    let nonce = Nonce::from_slice(&iv_bytes);
+    let ciphertext = match key.len() {
+        16 => Aes128Gcm::new_from_slice(&key)
+            .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?
+            .encrypt(nonce, plaintext.as_bytes()),
+        24 => Aes192Gcm::new_from_slice(&key)
+            .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?
+            .encrypt(nonce, plaintext.as_bytes()),
+        32 => Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?
+            .encrypt(nonce, plaintext.as_bytes()),
+        _ => unreachable!("decode_key validates key length"),
+    }
+    .map_err(|e| crate::error::Error::Config(format!("encryption failed: {e}")))?;
+    let mut combined = Zeroizing::new(Vec::with_capacity(12 + ciphertext.len()));
     combined.extend_from_slice(&iv_bytes);
     combined.extend_from_slice(&ciphertext);
     Ok(SecretString::new(
-        base64::engine::general_purpose::STANDARD.encode(combined),
+        base64::engine::general_purpose::STANDARD.encode(combined.as_slice()),
     ))
 }
 
@@ -175,8 +205,6 @@ fn decrypt_aes_gcm(
     encryption_key: &SecretString,
 ) -> crate::error::Result<SecretString> {
     let key = decode_key(encryption_key.expose())?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?;
     let combined = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .map_err(|e| crate::error::Error::Config(format!("invalid encrypted credential: {e}")))?;
@@ -185,12 +213,27 @@ fn decrypt_aes_gcm(
             "encrypted credential is too short".into(),
         ));
     }
-    let plaintext = cipher
-        .decrypt(Nonce::from_slice(&combined[..12]), &combined[12..])
-        .map_err(|_| crate::error::Error::Config("credential decryption failed".into()))?;
-    Ok(SecretString::new(String::from_utf8(plaintext).map_err(
-        |e| crate::error::Error::Config(format!("credential is not UTF-8: {e}")),
-    )?))
+    let nonce = Nonce::from_slice(&combined[..12]);
+    let payload = &combined[12..];
+    let plaintext = Zeroizing::new(
+        match key.len() {
+            16 => Aes128Gcm::new_from_slice(&key)
+                .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?
+                .decrypt(nonce, payload),
+            24 => Aes192Gcm::new_from_slice(&key)
+                .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?
+                .decrypt(nonce, payload),
+            32 => Aes256Gcm::new_from_slice(&key)
+                .map_err(|e| crate::error::Error::Config(format!("cipher init failed: {e}")))?
+                .decrypt(nonce, payload),
+            _ => unreachable!("decode_key validates key length"),
+        }
+        .map_err(|_| crate::error::Error::Config("credential decryption failed".into()))?,
+    );
+    Ok(SecretString::new(
+        String::from_utf8(plaintext.to_vec())
+            .map_err(|e| crate::error::Error::Config(format!("credential is not UTF-8: {e}")))?,
+    ))
 }
 
 /// Generate a random 256-bit key in the hex format accepted by the original.
@@ -253,5 +296,19 @@ mod tests {
         let json = serde_json::to_value(&material).unwrap();
         assert_eq!(json["kind"], "plaintext");
         assert_eq!(json["key"], "[REDACTED]");
+        let restored: ApiKeyMaterial = serde_json::from_value(json).unwrap();
+        assert!(restored.resolve(&SecretString::new("")).is_err());
+    }
+
+    #[test]
+    fn supports_128_192_256_bit_and_base64url_keys() {
+        for raw_len in [16usize, 24, 32] {
+            let key_bytes = vec![0x42u8; raw_len];
+            let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key_bytes);
+            let key = SecretString::new(b64url);
+            let enc = encrypt_aes_gcm("sk-secret-value", &key).unwrap();
+            let material = ApiKeyMaterial::Encrypted { ciphertext: enc };
+            assert_eq!(material.resolve(&key).unwrap().expose(), "sk-secret-value");
+        }
     }
 }

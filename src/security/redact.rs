@@ -8,11 +8,25 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)bearer\s+[a-z0-9._\-]{8,}").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)bearer\s+[a-z0-9._\-+/=]{8,}").unwrap());
+static BASIC_AUTH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)basic\s+[a-z0-9+/=]{8,}").unwrap());
 static SK_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bsk-[a-z0-9_\-]{12,}").unwrap());
 static AIB_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\baib_live_[a-z0-9_\-]{12,}").unwrap());
+    LazyLock::new(|| Regex::new(r"\baib_live_[a-zA-Z0-9_\-]+").unwrap());
+static AWS_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap());
+static GH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b").unwrap()
+});
+static SLACK_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b").unwrap());
+static JWT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b").unwrap()
+});
+static URL_USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@").unwrap());
 static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(api[_-]?key|password|secret|token)("?\s*[:=]\s*"?)([^\s,"'}]{6,})"#).unwrap()
 });
@@ -20,9 +34,21 @@ static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 /// Removes credentials and truncates long content before logging.
 pub fn redact(input: &str) -> String {
     let mut out = input.to_string();
-    for pattern in [&*BEARER, &*SK_KEY, &*AIB_KEY] {
+    for pattern in [
+        &*BEARER,
+        &*BASIC_AUTH,
+        &*SK_KEY,
+        &*AIB_KEY,
+        &*AWS_KEY,
+        &*GH_TOKEN,
+        &*SLACK_TOKEN,
+        &*JWT,
+    ] {
         out = pattern.replace_all(&out, "[REDACTED]").into_owned();
     }
+    out = URL_USERINFO
+        .replace_all(&out, "$1[REDACTED]:[REDACTED]@")
+        .into_owned();
     out = KEY_VALUE.replace_all(&out, "$1$2[REDACTED]").into_owned();
     if out.len() > 2000 {
         // Never split a UTF-8 character when bounding the logged preview.
@@ -39,15 +65,27 @@ pub fn redact(input: &str) -> String {
 /// True when the text contains a recognizable credential shape. Unlike
 /// [`redact`] this never truncates, so it is safe for input validation.
 pub fn contains_credentials(input: &str) -> bool {
-    [&*BEARER, &*SK_KEY, &*AIB_KEY, &*KEY_VALUE]
-        .iter()
-        .any(|pattern| pattern.is_match(input))
+    [
+        &*BEARER,
+        &*BASIC_AUTH,
+        &*SK_KEY,
+        &*AIB_KEY,
+        &*AWS_KEY,
+        &*GH_TOKEN,
+        &*SLACK_TOKEN,
+        &*JWT,
+        &*URL_USERINFO,
+        &*KEY_VALUE,
+    ]
+    .iter()
+    .any(|pattern| pattern.is_match(input))
 }
 
 /// Turn untrusted email content into a short, safe log snippet.
+/// Redacts before truncating so partial credentials cannot leak across the cut.
 pub fn preview_untrusted(input: &str, max_chars: usize) -> String {
-    let clean = input.chars().take(max_chars).collect::<String>();
-    redact(&clean)
+    let safe = redact(input);
+    safe.chars().take(max_chars).collect()
 }
 
 #[cfg(test)]
@@ -83,6 +121,14 @@ mod tests {
     fn detects_credentials_without_truncating_clean_text() {
         assert!(contains_credentials("api_key=secretvalue123"));
         assert!(contains_credentials("Authorization: Bearer abcdefghijkl"));
+        assert!(contains_credentials("aib_live_short"));
+        assert!(contains_credentials("AKIAIOSFODNN7EXAMPLE"));
         assert!(!contains_credentials("Our pricing starts at ten dollars."));
+    }
+
+    #[test]
+    fn preview_untrusted_redacts_before_truncating() {
+        let snippet = preview_untrusted("api_key=secretvalue123456", 14);
+        assert!(!snippet.contains("secret"));
     }
 }

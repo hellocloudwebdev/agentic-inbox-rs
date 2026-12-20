@@ -19,9 +19,11 @@
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
@@ -153,18 +155,26 @@ fn constant_time_equal(left: &str, right: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct McpAuthenticator {
     store: Arc<dyn SettingsStore>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl McpAuthenticator {
     pub fn new(store: Arc<dyn SettingsStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub async fn records(&self) -> Result<Vec<McpApiKeyRecord>> {
-        let value = self.store.get_setting(MCP_API_KEYS_SETTING).await?;
-        Ok(value
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default())
+        let Some(value) = self.store.get_setting(MCP_API_KEYS_SETTING).await? else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(value).map_err(|err| {
+            Error::storage(format!(
+                "corrupted MCP API key store ({MCP_API_KEYS_SETTING}): {err}"
+            ))
+        })
     }
 
     async fn save_records(&self, records: &[McpApiKeyRecord]) -> Result<()> {
@@ -241,7 +251,12 @@ impl McpAuthenticator {
         if mailbox_ids.is_empty() {
             return Err(Error::config("an MCP API key needs at least one mailbox"));
         }
-        let token = format!("{API_KEY_PREFIX}{}", Uuid::new_v4().simple());
+        let mut entropy = [0u8; 32];
+        rand::Rng::fill(&mut rand::rng(), &mut entropy);
+        let token = format!(
+            "{API_KEY_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(entropy)
+        );
         let record = McpApiKeyRecord {
             id: Uuid::new_v4().to_string(),
             label: label.into(),
@@ -251,6 +266,7 @@ impl McpAuthenticator {
             last_used_at: None,
             revoked_at: None,
         };
+        let _guard = self.write_lock.lock().await;
         let mut records = self.records().await?;
         records.push(record.clone());
         self.save_records(&records).await?;
@@ -259,6 +275,7 @@ impl McpAuthenticator {
 
     /// Mark a key revoked. Returns `false` when the ID is unknown.
     pub async fn revoke_key(&self, key_id: &str) -> Result<bool> {
+        let _guard = self.write_lock.lock().await;
         let mut records = self.records().await?;
         let Some(record) = records.iter_mut().find(|record| record.id == key_id) else {
             return Ok(false);
@@ -363,6 +380,8 @@ pub struct AccessTokenClaims {
     pub scopes: Vec<String>,
     #[serde(rename = "exp")]
     pub expires_at: i64,
+    #[serde(rename = "nbf", default)]
+    pub not_before: Option<i64>,
     #[serde(rename = "iss", default)]
     pub issuer: Option<String>,
 }
@@ -379,6 +398,7 @@ impl AccessTokenClaims {
             audience: audience.into_iter().collect(),
             scopes: scopes.into_iter().collect(),
             expires_at,
+            not_before: None,
             issuer: None,
         }
     }
@@ -474,12 +494,19 @@ impl AccessTokenVerifier for StaticAccessTokenVerifier {
 }
 
 fn normalized_resource(value: &str) -> String {
-    value.trim().trim_end_matches('/').to_ascii_lowercase()
+    let trimmed = value.trim().trim_end_matches('/');
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        // RFC 3986: scheme and host are case-insensitive, path is case-sensitive.
+        let path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&path);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    trimmed.to_string()
 }
 
-/// Enforce audience, expiry and required scopes. Signature and issuer
-/// verification belongs to [`AccessTokenVerifier`]; an optional expected issuer
-/// is checked here as defence in depth.
+/// Enforce audience, expiry, optional `nbf`, and required scopes. Signature and
+/// issuer verification belongs to [`AccessTokenVerifier`]; an optional expected
+/// issuer is checked here as defence in depth.
 pub fn validate_access_token(
     claims: &AccessTokenClaims,
     config: &McpOAuthConfig,
@@ -490,6 +517,11 @@ pub fn validate_access_token(
     }
     if claims.expires_at <= now_epoch_secs {
         return Err(auth_denied("OAuth token has expired"));
+    }
+    if let Some(nbf) = claims.not_before {
+        if nbf > now_epoch_secs {
+            return Err(auth_denied("OAuth token is not yet valid"));
+        }
     }
     let resource = normalized_resource(&config.resource_url);
     if resource.is_empty() {
@@ -512,7 +544,8 @@ pub fn validate_access_token(
         }
     }
     if let Some(expected) = &config.expected_issuer {
-        if claims.issuer.as_deref() != Some(expected.as_str()) {
+        let actual = claims.issuer.as_deref().map(normalized_resource);
+        if actual.as_deref() != Some(normalized_resource(expected).as_str()) {
             return Err(auth_denied("OAuth token issuer does not match"));
         }
     }
@@ -838,5 +871,41 @@ mod tests {
     fn oauth_principal_rejects_empty_mailbox_sets() {
         assert!(oauth_principal("user_1", &[]).is_none());
         assert!(oauth_principal("", &[mailbox("a@example.com")]).is_none());
+    }
+
+    #[tokio::test]
+    async fn corrupted_key_store_fails_closed_instead_of_wiping_keys() {
+        let store = store();
+        store
+            .seed_setting(MCP_API_KEYS_SETTING, serde_json::json!({"not": "an array"}))
+            .await;
+        let auth = McpAuthenticator::new(store);
+        assert!(auth.records().await.is_err());
+        assert!(auth
+            .create_key("new", vec!["a@example.com".into()])
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn oauth_enforces_nbf_and_path_case_sensitivity() {
+        let config = McpOAuthConfig::new("https://inbox.example.com/MCP");
+        let mut claims = AccessTokenClaims::new(
+            "user_1",
+            vec!["https://INBOX.EXAMPLE.COM/MCP/".into()],
+            vec!["profile".into()],
+            2_000,
+        );
+        claims.not_before = Some(1_500);
+        assert!(validate_access_token(&claims, &config, 1_000).is_err());
+        assert!(validate_access_token(&claims, &config, 1_600).is_ok());
+
+        let wrong_path_case = AccessTokenClaims::new(
+            "user_1",
+            vec!["https://inbox.example.com/mcp".into()],
+            vec!["profile".into()],
+            2_000,
+        );
+        assert!(validate_access_token(&wrong_path_case, &config, 1_600).is_err());
     }
 }

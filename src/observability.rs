@@ -5,11 +5,17 @@
 //! is safe to inspect in tests — while [`crate::security::redact`] keeps
 //! credentials and email bodies out of log lines.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+
+const MAX_DURATION_SAMPLES: usize = 1024;
+const MAX_DECISIONS: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
@@ -30,8 +36,8 @@ pub trait Metrics: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 struct MetricsState {
     counters: HashMap<String, u64>,
-    durations: HashMap<String, Vec<u64>>,
-    decisions: Vec<Decision>,
+    durations: HashMap<String, VecDeque<u64>>,
+    decisions: VecDeque<Decision>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,16 +55,18 @@ impl InMemoryMetrics {
     }
 
     pub async fn decisions(&self) -> Vec<Decision> {
-        self.state.read().await.decisions.clone()
+        self.state.read().await.decisions.iter().cloned().collect()
     }
 
     pub async fn average_ms(&self, name: &str) -> f64 {
         let state = self.state.read().await;
-        let samples = state.durations.get(name).cloned().unwrap_or_default();
+        let Some(samples) = state.durations.get(name) else {
+            return 0.0;
+        };
         if samples.is_empty() {
             0.0
         } else {
-            samples.iter().sum::<u64>() as f64 / samples.len() as f64
+            samples.iter().copied().sum::<u64>() as f64 / samples.len() as f64
         }
     }
 }
@@ -76,22 +84,21 @@ impl Metrics for InMemoryMetrics {
     }
 
     async fn duration_ms(&self, name: &str, value: u64) {
-        self.state
-            .write()
-            .await
-            .durations
-            .entry(name.to_string())
-            .or_default()
-            .push(value);
+        let mut state = self.state.write().await;
+        let samples = state.durations.entry(name.to_string()).or_default();
+        if samples.len() >= MAX_DURATION_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(value);
     }
 
     async fn decision(&self, decision: Decision) {
         let mut state = self.state.write().await;
-        // Keep the decision log bounded.
-        if state.decisions.len() >= 500 {
-            state.decisions.remove(0);
+        // Keep the decision log bounded with O(1) eviction.
+        if state.decisions.len() >= MAX_DECISIONS {
+            state.decisions.pop_front();
         }
-        state.decisions.push(decision);
+        state.decisions.push_back(decision);
     }
 }
 

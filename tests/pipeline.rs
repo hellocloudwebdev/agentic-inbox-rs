@@ -196,8 +196,14 @@ async fn disabled_permission_blocks_send_even_when_model_requests_it() {
         .await;
 
     let outcome = harness.pipeline.handle(event()).await.unwrap();
-    assert_ne!(outcome.status, InboundStatus::AutoReplyProcessed);
+    assert_eq!(outcome.status, InboundStatus::NoAction);
     assert!(harness.mailer.sent().await.is_empty());
+    assert!(harness
+        .store
+        .list_emails("owner@example.com", "draft", 10, 1)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -210,11 +216,11 @@ async fn tool_registry_is_the_only_send_boundary() {
     ));
     let mailer = Arc::new(RecordingMailer::new());
     let ctx = ToolContext {
-        caller: Caller::Mcp {
-            mailbox_id: "owner@example.com".into(),
-            key_id: "aib_live_key".into(),
-        },
-        mailbox_id: "owner@example.com".into(),
+        caller: Caller::mcp(
+            "owner@example.com",
+            "aib_live_key",
+            vec!["owner@example.com".into()],
+        ),
         settings: EmailAutomationSettings::default(),
         mailbox: store.clone(),
         settings_store: store.clone(),

@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Agentic Inbox pipeline — Rust rebuild demo ===\n");
 
     let store = Arc::new(InMemoryStore::with_default_config(SecretString::new(
-        "demo-encryption-key-not-a-real-secret",
+        agentic_inbox_pipeline::secrets::generate_encryption_key_hex(),
     )));
     let transport = Arc::new(MockTransport::new());
     let config = AgentConfig::default();
@@ -271,7 +271,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         json!({"to":"anyone@example.net","subject":"hi","body":"a long enough body to be verified"}),
         &agentic_inbox_pipeline::agent::ToolContext {
             caller: Caller::Chat { mailbox_id: "owner@example.com".into() },
-            mailbox_id: "owner@example.com".into(),
             settings: EmailAutomationSettings::default(),
             mailbox: store.clone(),
             settings_store: store.clone(),
@@ -389,6 +388,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "   {} → {} ({})",
             decision.stage, decision.outcome, decision.reason
         );
+    }
+    if decisions.len() > 8 {
+        println!("   ... ({} more decisions omitted)", decisions.len() - 8);
     }
 
     println!("\nDone. No external services were contacted.");

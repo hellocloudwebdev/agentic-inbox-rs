@@ -1,0 +1,13 @@
+target/
+.git/
+.github/
+.claude/
+node_modules/
+worker/node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+!.dev.vars.example
+*.md

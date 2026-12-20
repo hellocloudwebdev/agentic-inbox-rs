@@ -29,6 +29,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Check core library without server feature
+        run: cargo check --no-default-features
+
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 

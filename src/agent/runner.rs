@@ -77,6 +77,7 @@ pub struct ToolOutcome {
     pub name: String,
     pub success: bool,
     pub error: Option<String>,
+    pub draft_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,26 +173,28 @@ impl AgentRunner {
             .check_llm_rate_limit(&mailbox_id)
             .await?
         {
-            self.record("rate_limited", &redact(&reason)).await;
+            self.record(&mailbox_id, "rate_limited", &redact(&reason))
+                .await;
             return Err(Error::RateLimited(reason));
         }
 
         let ctx = ToolContext {
             caller: request.caller.clone(),
-            mailbox_id: mailbox_id.clone(),
             settings: request.settings,
             mailbox: self.services.mailbox.clone(),
             settings_store: self.services.settings_store.clone(),
             verifier: self.services.verifier.clone(),
             mailer: self.services.mailer.clone(),
         };
-        let specs = self.registry.specs();
+        let specs = self.registry.specs_for(&request.caller, &request.settings);
         let max_steps = request.max_steps.min(self.config.max_steps).max(1);
+        const MAX_TOOL_RESULT_CHARS: usize = 12_000;
         let mut messages = request.messages;
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
         let mut model = None;
         let mut text = String::new();
+        let mut seen_call_ids = std::collections::HashSet::new();
 
         for step in 1..=max_steps {
             let mut completion_request = CompletionRequest::new(messages.clone())
@@ -215,11 +218,12 @@ impl AgentRunner {
                         step,
                         kind: AgentEventKind::FinalText,
                         name: "assistant".into(),
-                        preview: redact(&text).chars().take(160).collect(),
+                        preview: crate::security::preview_untrusted(&text, 160),
                     },
                 )
                 .await;
-                self.record("completed", &model_label(&routed.model)).await;
+                self.record(&mailbox_id, "completed", &model_label(&routed.model))
+                    .await;
                 return Ok(AgentOutcome {
                     text,
                     steps: step,
@@ -230,16 +234,27 @@ impl AgentRunner {
                 });
             }
 
+            // Ensure every tool call ID is non-empty and unique across the turn
+            // so strict providers (Anthropic, OpenAI) accept tool_result pairs.
+            let mut normalized_calls = Vec::with_capacity(completion.tool_calls.len());
+            for (idx, mut call) in completion.tool_calls.into_iter().enumerate() {
+                if call.id.trim().is_empty() || !seen_call_ids.insert(call.id.clone()) {
+                    call.id = format!("call_{step}_{idx}");
+                    seen_call_ids.insert(call.id.clone());
+                }
+                normalized_calls.push(call);
+            }
+
             // Preserve assistant tool calls so the provider can pair the
             // following tool-result messages with the right call IDs.
             messages.push(Message {
                 role: crate::llm::Role::Assistant,
                 content: completion.text.clone(),
                 tool_call_id: None,
-                tool_calls: completion.tool_calls.clone(),
+                tool_calls: normalized_calls.clone(),
             });
 
-            for call in &completion.tool_calls {
+            for call in &normalized_calls {
                 tool_calls.push(call.name.clone());
                 emit(
                     &events,
@@ -247,10 +262,10 @@ impl AgentRunner {
                         step,
                         kind: AgentEventKind::ToolCall,
                         name: call.name.clone(),
-                        preview: redact(&call.arguments.to_string())
-                            .chars()
-                            .take(160)
-                            .collect(),
+                        preview: crate::security::preview_untrusted(
+                            &call.arguments.to_string(),
+                            160,
+                        ),
                     },
                 )
                 .await;
@@ -258,24 +273,52 @@ impl AgentRunner {
                     .registry
                     .execute(&call.name, call.arguments.clone(), &ctx)
                     .await;
-                let (result_text, success, error) = match value {
+                let (result_text, success, error, draft_id) = match value {
                     Ok(value) => {
-                        let error = value
-                            .get("error")
+                        let error = value.get("error").and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| Some(v.to_string()))
+                        });
+                        let ok_false = value.get("ok").and_then(|v| v.as_bool()) == Some(false);
+                        let success = error.is_none() && !ok_false;
+                        let draft_id = value
+                            .get("draftId")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
-                        let success = error.is_none();
-                        (value.to_string(), success, error)
+                        let mut serialized = value.to_string();
+                        if serialized.chars().count() > MAX_TOOL_RESULT_CHARS {
+                            let truncated: String =
+                                serialized.chars().take(MAX_TOOL_RESULT_CHARS).collect();
+                            serialized = json!({
+                                "truncated": true,
+                                "preview": truncated,
+                            })
+                            .to_string();
+                        }
+                        (serialized, success, error, draft_id)
                     }
                     Err(err) => {
                         let message = redact(&err.to_string());
-                        (json!({"error": message}).to_string(), false, Some(message))
+                        tracing::debug!(
+                            mailbox_id = %mailbox_id,
+                            tool = %call.name,
+                            error = %message,
+                            "tool execution returned error"
+                        );
+                        (
+                            json!({"error": message}).to_string(),
+                            false,
+                            Some(message),
+                            None,
+                        )
                     }
                 };
                 tool_results.push(ToolOutcome {
                     name: call.name.clone(),
                     success,
                     error,
+                    draft_id,
                 });
                 emit(
                     &events,
@@ -283,7 +326,7 @@ impl AgentRunner {
                         step,
                         kind: AgentEventKind::ToolResult,
                         name: call.name.clone(),
-                        preview: redact(&result_text).chars().take(160).collect(),
+                        preview: crate::security::preview_untrusted(&result_text, 160),
                     },
                 )
                 .await;
@@ -291,7 +334,8 @@ impl AgentRunner {
             }
         }
 
-        self.record("max_steps", &model.clone().unwrap_or_default())
+        tracing::warn!(mailbox_id = %mailbox_id, steps = max_steps, "agent reached max_steps");
+        self.record(&mailbox_id, "max_steps", &model.clone().unwrap_or_default())
             .await;
         Ok(AgentOutcome {
             text,
@@ -303,14 +347,14 @@ impl AgentRunner {
         })
     }
 
-    async fn record(&self, outcome: &str, reason: &str) {
+    async fn record(&self, mailbox_id: &str, outcome: &str, reason: &str) {
         self.metrics.counter("agent.run", 1).await;
         self.metrics
             .decision(Decision {
                 stage: "agent".into(),
                 outcome: outcome.to_string(),
                 reason: reason.to_string(),
-                mailbox_id: None,
+                mailbox_id: Some(mailbox_id.to_string()),
             })
             .await;
     }

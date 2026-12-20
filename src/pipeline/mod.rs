@@ -14,7 +14,10 @@ pub use notifications::{
     NotificationState, PendingNotification, RecordingNotificationSender, DEFAULT_DIGEST_TIME,
     DEFAULT_UTC_OFFSET_MINUTES,
 };
-pub use text::{build_quoted_reply_block, split_quoted_block, strip_html_to_text, text_to_html};
+pub use text::{
+    build_quoted_reply_block, escape_html, is_valid_email_address, sanitize_header_value,
+    split_quoted_block, strip_bidi_and_zero_width, strip_html_to_text, text_to_html,
+};
 pub use verify::{DraftVerifier, VerificationResult, VerifyOptions};
 
 pub mod inbound;

@@ -3,3 +3,10 @@
 .DS_Store
 Thumbs.db
 *.pdb
+.claude/
+.wrangler/
+.dev.vars
+.env
+.env.local
+worker/node_modules/
+node_modules/

@@ -31,8 +31,9 @@ pub fn build_chat_context(
                 last.push(message.clone());
             }
         }
-        // Tool-role messages (if persisted) attach to the last turn as well.
-        if message.role == "tool" {
+        // Tool-role messages (if persisted) attach to the last completed turn
+        // only when no new user turn is pending, preventing cross-turn drift.
+        if message.role == "tool" && pending_user.is_none() {
             if let Some(last) = completed_turns.last_mut() {
                 last.push(message.clone());
             }

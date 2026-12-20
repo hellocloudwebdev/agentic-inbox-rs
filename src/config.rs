@@ -183,17 +183,32 @@ impl LlmConfig {
 
     pub fn add_provider(&mut self, provider: LlmProvider) {
         self.version = self.version.wrapping_add(1);
-        self.providers.push(provider);
+        if let Some(existing) = self.providers.iter_mut().find(|p| p.id == provider.id) {
+            *existing = provider;
+        } else {
+            self.providers.push(provider);
+        }
     }
 
-    /// Ordered targets for a role: primary, configured fallbacks, built-in.
+    /// Ordered, deduplicated targets for a role: primary, configured fallbacks,
+    /// built-in.
     pub fn targets_for(&self, role: LlmRole) -> Vec<RoleTarget> {
-        let mut targets = Vec::new();
+        let mut targets: Vec<RoleTarget> = Vec::new();
+        let mut push_unique = |target: RoleTarget| {
+            if !target.provider_id.is_empty()
+                && !target.model.is_empty()
+                && !targets.contains(&target)
+            {
+                targets.push(target);
+            }
+        };
         if let Some(primary) = self.routing.get(&role) {
-            targets.push(primary.clone());
+            push_unique(primary.clone());
         }
         if let Some(extra) = self.fallbacks.get(&role) {
-            targets.extend(extra.iter().cloned());
+            for target in extra {
+                push_unique(target.clone());
+            }
         }
         if self.fallback_to_builtin {
             let builtin_model = match role {
@@ -202,13 +217,8 @@ impl LlmConfig {
                 LlmRole::Verifier => builtin_models::VERIFIER,
                 LlmRole::Scanner => builtin_models::SCANNER,
             };
-            let target = RoleTarget::new(BUILTIN_PROVIDER_ID, builtin_model);
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
+            push_unique(RoleTarget::new(BUILTIN_PROVIDER_ID, builtin_model));
         }
-        // A malformed target with no provider/model is never usable.
-        targets.retain(|t| !t.provider_id.is_empty() && !t.model.is_empty());
         targets
     }
 

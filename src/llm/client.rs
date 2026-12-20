@@ -1,6 +1,11 @@
 //! Model transport: HTTP providers plus a scriptable mock for tests.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use reqwest::{redirect::Policy, Url};
@@ -13,11 +18,16 @@ use crate::{
     secrets::SecretString,
     security::{
         redact,
-        url::{validate_provider_url, DnsResolver, TokioDnsResolver, UrlPolicy},
+        url::{validate_and_resolve_provider_url, DnsResolver, TokioDnsResolver, UrlPolicy},
     },
 };
 
 use super::types::{Completion, CompletionRequest, Role, ToolCall};
+
+const VALIDATED_URL_TTL: Duration = Duration::from_secs(60);
+const MAX_VALIDATED_URLS: usize = 128;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[async_trait]
 pub trait ModelTransport: Send + Sync + std::fmt::Debug {
@@ -32,11 +42,17 @@ pub trait ModelTransport: Send + Sync + std::fmt::Debug {
 }
 
 #[derive(Debug, Clone)]
-pub struct HttpTransport {
+struct PinnedProvider {
+    url: Url,
     client: reqwest::Client,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpTransport {
     resolver: Arc<dyn DnsResolver>,
     policy: UrlPolicy,
-    validated: Arc<RwLock<HashMap<String, Url>>>,
+    validated: Arc<RwLock<HashMap<String, PinnedProvider>>>,
 }
 
 impl Default for HttpTransport {
@@ -48,32 +64,100 @@ impl Default for HttpTransport {
 impl HttpTransport {
     pub fn new(policy: UrlPolicy, resolver: Arc<dyn DnsResolver>) -> Self {
         Self {
-            // No redirects: a provider must never redirect credentials to an
-            // arbitrary host after we validated the base URL.
-            client: reqwest::Client::builder()
-                .redirect(Policy::none())
-                .build()
-                .expect("reqwest client"),
             resolver,
             policy,
             validated: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    async fn base_url(&self, provider: &LlmProvider) -> Result<Url> {
-        if let Some(url) = self.validated.read().await.get(&provider.base_url) {
-            return Ok(url.clone());
+    async fn pinned(&self, provider: &LlmProvider) -> Result<(Url, reqwest::Client)> {
+        if let Some(entry) = self.validated.read().await.get(&provider.base_url) {
+            if Instant::now() < entry.expires_at {
+                return Ok((entry.url.clone(), entry.client.clone()));
+            }
         }
-        let parsed =
-            validate_provider_url(&provider.base_url, &self.policy, self.resolver.as_ref()).await?;
+        let (parsed, ips) = validate_and_resolve_provider_url(
+            &provider.base_url,
+            &self.policy,
+            self.resolver.as_ref(),
+        )
+        .await?;
         let url = Url::parse(parsed.as_str())
             .map_err(|e| Error::UnsafeUrl(format!("validated URL could not be parsed: {e}")))?;
-        self.validated
-            .write()
-            .await
-            .insert(provider.base_url.clone(), url.clone());
-        Ok(url)
+        let host = url
+            .host_str()
+            .ok_or_else(|| Error::UnsafeUrl("validated URL has no host".into()))?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 443)).collect();
+        // No redirects and pinned resolved addresses: prevent both redirect
+        // credential leaks and DNS-rebinding TOCTOU windows.
+        let mut builder = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(HTTP_CONNECT_TIMEOUT);
+        if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| Error::Config(format!("failed to build HTTP client: {e}")))?;
+        let mut cache = self.validated.write().await;
+        if cache.len() >= MAX_VALIDATED_URLS {
+            let now = Instant::now();
+            cache.retain(|_, v| now < v.expires_at);
+            if cache.len() >= MAX_VALIDATED_URLS {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            provider.base_url.clone(),
+            PinnedProvider {
+                url: url.clone(),
+                client: client.clone(),
+                expires_at: Instant::now() + VALIDATED_URL_TTL,
+            },
+        );
+        Ok((url, client))
     }
+}
+
+async fn read_body_bounded(
+    mut response: reqwest::Response,
+    provider: &LlmProvider,
+    model: &str,
+    status: u16,
+) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        provider_error(
+            provider,
+            model,
+            format!("response read failed: {}", redact(&e.to_string())),
+            Some(status),
+            RetryClass::Transient,
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(provider_error(
+                provider,
+                model,
+                format!("provider response exceeded {MAX_RESPONSE_BYTES} bytes"),
+                Some(status),
+                RetryClass::Permanent,
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        provider_error(
+            provider,
+            model,
+            format!("invalid UTF-8 response: {}", redact(&e.to_string())),
+            Some(status),
+            RetryClass::Permanent,
+        )
+    })
 }
 
 #[async_trait]
@@ -98,7 +182,7 @@ impl ModelTransport for HttpTransport {
             )));
         }
 
-        let base = self.base_url(provider).await?;
+        let (base, client) = self.pinned(provider).await?;
         let url = endpoint(&base, provider.kind)?;
         let body = match provider.kind {
             ProviderKind::Anthropic => anthropic_body(request),
@@ -106,7 +190,7 @@ impl ModelTransport for HttpTransport {
             _ => openai_body(request),
         };
 
-        let mut builder = self.client.post(url.clone());
+        let mut builder = client.post(url.clone());
         match provider.kind {
             ProviderKind::Anthropic => {
                 builder = builder
@@ -122,22 +206,14 @@ impl ModelTransport for HttpTransport {
             provider_error(
                 provider,
                 &request.model,
-                format!("transport error: {e}"),
+                format!("transport error: {}", redact(&e.to_string())),
                 None,
                 RetryClass::Transient,
             )
         })?;
 
         let status = response.status();
-        let raw = response.text().await.map_err(|e| {
-            provider_error(
-                provider,
-                &request.model,
-                format!("response read failed: {e}"),
-                Some(status.as_u16()),
-                RetryClass::Transient,
-            )
-        })?;
+        let raw = read_body_bounded(response, provider, &request.model, status.as_u16()).await?;
 
         if !status.is_success() {
             let message = extract_error_message(&raw);
@@ -155,7 +231,7 @@ impl ModelTransport for HttpTransport {
             provider_error(
                 provider,
                 &request.model,
-                format!("invalid provider JSON: {e}"),
+                format!("invalid provider JSON: {}", redact(&e.to_string())),
                 Some(status.as_u16()),
                 RetryClass::Permanent,
             )
@@ -181,13 +257,37 @@ impl ModelTransport for HttpTransport {
 }
 
 fn endpoint(base: &Url, kind: ProviderKind) -> Result<Url> {
-    let suffix = match kind {
-        ProviderKind::Anthropic => "/v1/messages",
-        ProviderKind::OpenAiResponses => "/responses",
-        _ => "/chat/completions",
+    let base_path = base.path().trim_end_matches('/');
+    let path = match kind {
+        ProviderKind::Anthropic => {
+            if base_path.ends_with("/v1/messages") {
+                base_path.to_string()
+            } else if base_path.ends_with("/v1") {
+                format!("{base_path}/messages")
+            } else {
+                format!("{base_path}/v1/messages")
+            }
+        }
+        ProviderKind::OpenAiResponses => {
+            if base_path.ends_with("/responses") {
+                base_path.to_string()
+            } else if base_path.is_empty() {
+                "/v1/responses".to_string()
+            } else {
+                format!("{base_path}/responses")
+            }
+        }
+        _ => {
+            if base_path.ends_with("/chat/completions") {
+                base_path.to_string()
+            } else if base_path.is_empty() {
+                "/v1/chat/completions".to_string()
+            } else {
+                format!("{base_path}/chat/completions")
+            }
+        }
     };
     let mut url = base.clone();
-    let path = format!("{}{}", base.path().trim_end_matches('/'), suffix);
     url.set_path(&path);
     Ok(url)
 }
@@ -256,12 +356,57 @@ fn openai_body(request: &CompletionRequest) -> Value {
 }
 
 fn responses_body(request: &CompletionRequest) -> Value {
+    let mut instructions_parts: Vec<String> = Vec::new();
+    if let Some(system) = &request.system {
+        if !system.trim().is_empty() {
+            instructions_parts.push(system.clone());
+        }
+    }
+    let mut input: Vec<Value> = Vec::new();
+    for message in &request.messages {
+        match message.role {
+            Role::System => {
+                if !message.content.trim().is_empty() {
+                    instructions_parts.push(message.content.clone());
+                }
+            }
+            Role::Tool => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "output": message.content,
+                }));
+            }
+            Role::Assistant if !message.tool_calls.is_empty() => {
+                if !message.content.is_empty() {
+                    input.push(json!({"role": "assistant", "content": message.content}));
+                }
+                for call in &message.tool_calls {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".into()),
+                    }));
+                }
+            }
+            _ => {
+                input.push(json!({"role": message.role.as_str(), "content": message.content}));
+            }
+        }
+    }
     let mut body = json!({
         "model": request.model,
-        "input": openai_messages(request),
+        "input": input,
     });
-    if let Some(system) = &request.system {
-        body["instructions"] = json!(system);
+    if !instructions_parts.is_empty() {
+        body["instructions"] = json!(instructions_parts.join("\n\n"));
+    }
+    if let Some(t) = request.temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(t) = request.max_tokens {
+        body["max_output_tokens"] = json!(t);
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request
@@ -279,18 +424,39 @@ fn responses_body(request: &CompletionRequest) -> Value {
 }
 
 fn anthropic_body(request: &CompletionRequest) -> Value {
-    let mut messages = Vec::new();
+    let mut system_parts: Vec<String> = Vec::new();
+    if let Some(system) = &request.system {
+        if !system.trim().is_empty() {
+            system_parts.push(system.clone());
+        }
+    }
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_tool_results: Vec<Value> = Vec::new();
+    let flush_tool_results = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": std::mem::take(pending),
+            }));
+        }
+    };
+
     for message in &request.messages {
         match message.role {
-            Role::Tool => messages.push(json!({
-                "role": "user",
-                "content": [{
+            Role::System => {
+                if !message.content.trim().is_empty() {
+                    system_parts.push(message.content.clone());
+                }
+            }
+            Role::Tool => {
+                pending_tool_results.push(json!({
                     "type": "tool_result",
                     "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
                     "content": message.content,
-                }],
-            })),
+                }));
+            }
             Role::Assistant if !message.tool_calls.is_empty() => {
+                flush_tool_results(&mut messages, &mut pending_tool_results);
                 let mut content: Vec<Value> = Vec::new();
                 if !message.content.is_empty() {
                     content.push(json!({"type": "text", "text": message.content}));
@@ -305,19 +471,27 @@ fn anthropic_body(request: &CompletionRequest) -> Value {
                 }
                 messages.push(json!({"role": "assistant", "content": content}));
             }
-            _ => messages.push(json!({
-                "role": message.role.as_str(),
-                "content": message.content,
-            })),
+            _ => {
+                flush_tool_results(&mut messages, &mut pending_tool_results);
+                if message.content.is_empty() && message.role == Role::Assistant {
+                    continue;
+                }
+                messages.push(json!({
+                    "role": message.role.as_str(),
+                    "content": message.content,
+                }));
+            }
         }
     }
+    flush_tool_results(&mut messages, &mut pending_tool_results);
+
     let mut body = json!({
         "model": request.model,
         "max_tokens": request.max_tokens.unwrap_or(4096),
         "messages": messages,
     });
-    if let Some(system) = &request.system {
-        body["system"] = json!(system);
+    if !system_parts.is_empty() {
+        body["system"] = json!(system_parts.join("\n\n"));
     }
     if let Some(t) = request.temperature {
         body["temperature"] = json!(t);
@@ -354,6 +528,22 @@ fn usage_from(value: Option<&Value>) -> super::types::TokenUsage {
     }
 }
 
+fn parse_tool_arguments(value: Option<&Value>, tool_name: &str) -> Result<Value> {
+    match value {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(json!({})),
+        Some(Value::String(raw)) => serde_json::from_str(raw).map_err(|e| {
+            Error::Parse(format!(
+                "invalid JSON arguments for tool '{tool_name}': {e}"
+            ))
+        }),
+        Some(Value::Object(_)) => Ok(value.cloned().unwrap_or_else(|| json!({}))),
+        Some(_) => Err(Error::Parse(format!(
+            "tool '{tool_name}' arguments must be a JSON string or object"
+        ))),
+    }
+}
+
 fn parse_openai(value: &Value) -> Result<Completion> {
     let choice = value
         .get("choices")
@@ -363,11 +553,15 @@ fn parse_openai(value: &Value) -> Result<Completion> {
     let message = choice
         .get("message")
         .ok_or_else(|| Error::Parse("choice had no message".into()))?;
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let text = match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in calls {
@@ -380,11 +574,7 @@ fn parse_openai(value: &Value) -> Result<Completion> {
             if name.is_empty() {
                 continue;
             }
-            let raw_args = function
-                .and_then(|f| f.get("arguments"))
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let arguments = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            let arguments = parse_tool_arguments(function.and_then(|f| f.get("arguments")), &name)?;
             tool_calls.push(ToolCall {
                 id: call
                     .get("id")
@@ -409,6 +599,14 @@ fn parse_openai(value: &Value) -> Result<Completion> {
 }
 
 fn parse_responses(value: &Value) -> Result<Completion> {
+    if value.get("status").and_then(Value::as_str) == Some("failed") {
+        let msg = value
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("responses API reported failed status");
+        return Err(Error::Parse(msg.chars().take(500).collect()));
+    }
     let output = value
         .get("output")
         .and_then(Value::as_array)
@@ -439,10 +637,7 @@ fn parse_responses(value: &Value) -> Result<Completion> {
             if name.is_empty() {
                 continue;
             }
-            let raw = item
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
+            let arguments = parse_tool_arguments(item.get("arguments"), &name)?;
             tool_calls.push(ToolCall {
                 id: item
                     .get("call_id")
@@ -450,7 +645,7 @@ fn parse_responses(value: &Value) -> Result<Completion> {
                     .unwrap_or("")
                     .to_string(),
                 name,
-                arguments: serde_json::from_str(raw).unwrap_or_else(|_| json!({})),
+                arguments,
             });
         }
     }
@@ -518,19 +713,22 @@ fn parse_anthropic(value: &Value) -> Result<Completion> {
 }
 
 fn extract_error_message(raw: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+    let msg = if let Ok(value) = serde_json::from_str::<Value>(raw) {
         if let Some(msg) = value
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
         {
-            return msg.to_string();
+            msg.to_string()
+        } else if let Some(msg) = value.get("message").and_then(Value::as_str) {
+            msg.to_string()
+        } else {
+            raw.to_string()
         }
-        if let Some(msg) = value.get("message").and_then(Value::as_str) {
-            return msg.to_string();
-        }
-    }
-    raw.chars().take(500).collect()
+    } else {
+        raw.to_string()
+    };
+    msg.chars().take(500).collect()
 }
 
 fn classify_status(status: u16) -> RetryClass {
@@ -715,5 +913,117 @@ mod tests {
         assert!(rt
             .block_on(transport.complete(&provider, None, &request))
             .is_err());
+    }
+
+    #[test]
+    fn endpoint_normalizes_v1_and_bare_hosts() {
+        let anthropic_v1 = Url::parse("https://api.anthropic.com/v1").unwrap();
+        assert_eq!(
+            endpoint(&anthropic_v1, ProviderKind::Anthropic)
+                .unwrap()
+                .path(),
+            "/v1/messages"
+        );
+        let anthropic_root = Url::parse("https://api.anthropic.com").unwrap();
+        assert_eq!(
+            endpoint(&anthropic_root, ProviderKind::Anthropic)
+                .unwrap()
+                .path(),
+            "/v1/messages"
+        );
+        let openai_root = Url::parse("https://api.openai.com").unwrap();
+        assert_eq!(
+            endpoint(&openai_root, ProviderKind::OpenAiChatCompletions)
+                .unwrap()
+                .path(),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint(&openai_root, ProviderKind::OpenAiResponses)
+                .unwrap()
+                .path(),
+            "/v1/responses"
+        );
+    }
+
+    #[test]
+    fn responses_body_uses_native_tool_items_without_duplicate_system() {
+        let mut req = CompletionRequest::new(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "get_email".into(),
+                    arguments: json!({"emailId": "e1"}),
+                }],
+            },
+            Message::tool_result("c1", r#"{"ok":true}"#),
+        ])
+        .with_system("sys prompt");
+        req.temperature = Some(0.1);
+        req.max_tokens = Some(256);
+        let body = responses_body(&req);
+        assert_eq!(body["instructions"], "sys prompt");
+        assert_eq!(body["max_output_tokens"], 256);
+        let input = body["input"].as_array().unwrap();
+        assert!(input
+            .iter()
+            .all(|item| item.get("role").and_then(Value::as_str) != Some("system")));
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[2]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn anthropic_body_hoists_system_and_merges_consecutive_tool_results() {
+        let req = CompletionRequest::new(vec![
+            Message::system("extra sys"),
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "a".into(),
+                        arguments: json!({}),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "b".into(),
+                        arguments: json!({}),
+                    },
+                ],
+            },
+            Message::tool_result("c1", "r1"),
+            Message::tool_result("c2", "r2"),
+        ])
+        .with_system("main sys");
+        let body = anthropic_body(&req);
+        assert_eq!(body["system"], "main sys\n\nextra sys");
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn malformed_tool_arguments_return_parse_error() {
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "send_reply", "arguments": "{broken"}
+                    }]
+                }
+            }]
+        });
+        assert!(matches!(parse_openai(&body), Err(Error::Parse(_))));
     }
 }

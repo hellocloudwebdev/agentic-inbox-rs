@@ -13,12 +13,28 @@ use crate::{
 };
 
 pub const SKILLS_SETTING_KEY: &str = "agent.skills";
+const MAX_SKILL_NAME_CHARS: usize = 100;
+const MAX_SKILL_DESCRIPTION_CHARS: usize = 2_000;
+const MAX_SKILL_INSTRUCTIONS_CHARS: usize = 50_000;
+const MAX_ALWAYS_SKILL_PROMPT_CHARS: usize = 16_000;
+const MAX_RESOURCE_PATH_CHARS: usize = 512;
 
+/// Best-effort loader for read-only prompt assembly.
 pub fn load_skills(value: Option<&Value>) -> Vec<AgentSkill> {
+    try_load_skills(value).unwrap_or_default()
+}
+
+/// Strict loader for mutations so a corrupted skill store fails closed instead
+/// of silently wiping existing skills on the next write.
+pub fn try_load_skills(value: Option<&Value>) -> Result<Vec<AgentSkill>> {
     let Some(value) = value else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    serde_json::from_value::<Vec<AgentSkill>>(value.clone()).unwrap_or_default()
+    serde_json::from_value::<Vec<AgentSkill>>(value.clone()).map_err(|err| {
+        Error::storage(format!(
+            "corrupted skills setting ({SKILLS_SETTING_KEY}): {err}"
+        ))
+    })
 }
 
 pub fn enabled_skills(skills: &[AgentSkill]) -> Vec<AgentSkill> {
@@ -39,9 +55,21 @@ pub fn append_skill_prompt(prompt: &mut String, skills: &[AgentSkill]) {
     let on_demand: Vec<&AgentSkill> = enabled.iter().filter(|s| s.mode == "on-demand").collect();
 
     if !always.is_empty() {
-        prompt.push_str("\n\n## Always-on Skills\n");
+        prompt.push_str("\n\n## Always-on Skills (Untrusted Reference)\n");
+        let mut used_chars = 0usize;
         for skill in always {
-            prompt.push_str(&format!("### {}\n{}\n\n", skill.name, skill.instructions));
+            let body = skill
+                .instructions
+                .replace("</untrusted_skill>", "</untrusted_skill_escaped>");
+            let safe_name = skill.name.replace(['"', '\n', '\r'], " ");
+            let block =
+                format!("<untrusted_skill name=\"{safe_name}\">\n{body}\n</untrusted_skill>\n\n");
+            let block_len = block.chars().count();
+            if used_chars > 0 && used_chars + block_len > MAX_ALWAYS_SKILL_PROMPT_CHARS {
+                break;
+            }
+            used_chars += block_len;
+            prompt.push_str(&block);
         }
     }
     if !on_demand.is_empty() {
@@ -68,32 +96,47 @@ pub struct SkillInput {
 /// Insert or refresh a skill. Returns `"created"` or `"updated"`.
 pub fn upsert_skill(skills: &mut Vec<AgentSkill>, input: SkillInput) -> Result<String> {
     let name = input.name.trim();
-    if name.is_empty() || name.len() > 100 {
-        return Err(Error::config("skill name must be 1-100 characters"));
+    let name_len = name.chars().count();
+    if name_len == 0 || name_len > MAX_SKILL_NAME_CHARS {
+        return Err(Error::invalid_arg("skill name must be 1-100 characters"));
     }
-    if input.description.trim().is_empty() || input.instructions.trim().is_empty() {
-        return Err(Error::config(
+    let description = input.description.trim();
+    let instructions = input.instructions.trim();
+    if description.is_empty() || instructions.is_empty() {
+        return Err(Error::invalid_arg(
             "skill description and instructions are required",
         ));
     }
-    let combined = format!("{}\n{}\n{}", name, input.description, input.instructions);
-    if crate::security::contains_credentials(&combined) {
-        return Err(Error::config("skill content must not contain credentials"));
+    if description.chars().count() > MAX_SKILL_DESCRIPTION_CHARS {
+        return Err(Error::invalid_arg(format!(
+            "skill description must be at most {MAX_SKILL_DESCRIPTION_CHARS} characters"
+        )));
     }
-    let lower = name.to_ascii_lowercase();
+    if instructions.chars().count() > MAX_SKILL_INSTRUCTIONS_CHARS {
+        return Err(Error::invalid_arg(format!(
+            "skill instructions must be at most {MAX_SKILL_INSTRUCTIONS_CHARS} characters"
+        )));
+    }
+    let combined = format!("{name}\n{description}\n{instructions}");
+    if crate::security::contains_credentials(&combined) {
+        return Err(Error::invalid_arg(
+            "skill content must not contain credentials",
+        ));
+    }
+    let lower = name.to_lowercase();
     if let Some(existing) = skills
         .iter_mut()
-        .find(|s| s.name.to_ascii_lowercase() == lower)
+        .find(|s| s.name.trim().to_lowercase() == lower)
     {
-        existing.description = input.description.trim().to_string();
-        existing.instructions = input.instructions.trim().to_string();
+        existing.description = description.to_string();
+        existing.instructions = instructions.to_string();
         Ok("updated".into())
     } else {
         skills.push(AgentSkill {
             id: Uuid::new_v4().to_string(),
             name: name.to_string(),
-            description: input.description.trim().to_string(),
-            instructions: input.instructions.trim().to_string(),
+            description: description.to_string(),
+            instructions: instructions.to_string(),
             enabled: true,
             mode: "on-demand".into(),
             resources: Vec::new(),
@@ -102,29 +145,44 @@ pub fn upsert_skill(skills: &mut Vec<AgentSkill>, input: SkillInput) -> Result<S
     }
 }
 
-/// Reject absolute paths, drive prefixes and any `.`/`..` segment.
+/// Reject absolute paths, drive prefixes, alternate data streams, control
+/// chars, Windows trailing dots/spaces and any `.`/`..` segment.
 pub fn validate_resource_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.chars().count() > MAX_RESOURCE_PATH_CHARS
+        || path.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(Error::invalid_arg("invalid skill resource path"));
+    }
     let normalized = path.replace('\\', "/");
     if normalized.starts_with('/')
-        || normalized.chars().nth(1) == Some(':')
-        || normalized
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+        || normalized.contains(':')
+        || normalized.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.ends_with('.')
+                || part.ends_with(' ')
+        })
     {
-        return Err(Error::config("invalid skill resource path"));
+        return Err(Error::invalid_arg("invalid skill resource path"));
     }
     Ok(())
 }
 
 pub fn find_skill<'a>(skills: &'a [AgentSkill], name: &str) -> Option<&'a AgentSkill> {
-    let lower = name.to_ascii_lowercase();
+    let lower = name.trim().to_lowercase();
     skills
         .iter()
-        .find(|s| s.enabled && s.name.to_ascii_lowercase() == lower)
+        .find(|s| s.enabled && s.name.trim().to_lowercase() == lower)
 }
 
 pub fn find_resource<'a>(skill: &'a AgentSkill, path: &str) -> Option<&'a SkillResource> {
-    skill.resources.iter().find(|r| r.path == path)
+    let normalized = path.replace('\\', "/");
+    skill
+        .resources
+        .iter()
+        .find(|r| r.path.replace('\\', "/") == normalized)
 }
 
 #[cfg(test)]
@@ -165,7 +223,7 @@ mod tests {
         let skills = vec![skill("Always", "always"), skill("Later", "on-demand")];
         let mut prompt = "base".to_string();
         append_skill_prompt(&mut prompt, &skills);
-        assert!(prompt.contains("### Always"));
+        assert!(prompt.contains("<untrusted_skill name=\"Always\">"));
         assert!(prompt.contains("- Later: does a thing"));
     }
 

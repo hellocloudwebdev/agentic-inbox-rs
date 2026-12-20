@@ -151,7 +151,7 @@ tests/pipeline.rs    public-API integration tests
 ## Run
 
 ```bash
-cargo test              # unit + integration tests (102 + 4 currently)
+cargo test              # unit + integration tests (129 + 4 currently)
 cargo run --bin pipeline-demo
 ```
 
@@ -162,20 +162,78 @@ authenticated MCP principal and the audit decisions recorded during the run. It
 contacts no external services. CI runs formatting, Clippy with warnings denied,
 tests and a release build on every push and pull request.
 
-## Wiring a real deployment
+## Deploying on Cloudflare (Containers + Worker + Neon Postgres)
 
-Implement the five traits for your infrastructure:
+The crate now ships an optional `server` feature (enabled by default) providing the
+`agentic-inbox-server` binary backed by:
 
-- `SettingsStore` → Postgres/Neon (config, mailbox settings, skills).
-- `MailboxStore` → per-mailbox store (SQLite/Durable Object), including the
-  `mark_inbound_processed` idempotency key. `check_send_rate_limit` is a
-  compatibility hook; the bundled store imposes no quota.
-- `ConversationStore` → chat transcript storage.
-- `ModelTransport` → `HttpTransport` already implements OpenAI-compatible,
-  OpenAI responses/chat and Anthropic; register a built-in transport for local
-  models. Keep `UrlPolicy::default()` (no loopback) in production.
-- `MailTransport` → SMTP/Resend/etc.; the permission checks live in the tool
-  registry, so the transport itself needs no authorization logic.
+- **PostgreSQL / Neon (`src/runtime/postgres.rs`)** — reuses upstream's
+  `mailboxes`, `mailbox_settings`, and `app_settings` tables (including upstream
+  camelCase `llm.config` compatibility) and adds `emails`, `attachments`,
+  `inbound_claims`, `agent_messages`, and `llm_rate_events`.
+- **SMTP (`src/runtime/smtp.rs`)** — Zoho-compatible STARTTLS (587) / implicit
+  TLS (465) implementing both `MailTransport` and `NotificationSender`.
+- **Workers AI REST fallback (`src/runtime/workers_ai.rs`)** — routes
+  `ProviderKind::Builtin` to Cloudflare Workers AI when
+  `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are set.
+- **Auth (`src/runtime/auth.rs`)** — Clerk JWKS JWT verification (RS256/ES256)
+  for MCP OAuth and `/api/*` operator sessions, Clerk Backend API verified
+  primary-email allowlisting, HMAC-SHA256 webhook verification (±300 s window),
+  and constant-time internal cron secret verification.
+- **Stateless MCP Streamable HTTP (`src/runtime/mcp_http.rs`)** — `POST /mcp`
+  with all 14 upstream MCP tools and RFC 9728 `/.well-known/oauth-protected-resource`.
+- **Axum REST API (`src/runtime/http.rs`)** — `/healthz`, `/readyz`,
+  `/webhooks/inbound`, `/internal/cron`, and Clerk-protected `/api/*` routes.
+- **Cloudflare Worker + Container (`worker/src/index.ts`, `wrangler.jsonc`, `Dockerfile`)**
+  — modern Durable Object `this.ctx.container` API (`scheduling_policy: "default"`),
+  Email Routing raw RFC 822 forwarder (HMAC-signed), `*/15 * * * *` cron trigger,
+  and external blocking of `/internal/*`.
+
+### Deployment runbook
+
+1. Copy `.env.example` / `.dev.vars.example` for local testing (never commit real secrets).
+2. Authenticate Wrangler (`wrangler login`) and push secrets:
+
+   ```bash
+   wrangler secret put DATABASE_URL
+   wrangler secret put LLM_ENCRYPTION_KEY
+   wrangler secret put WEBHOOK_SIGNING_SECRET
+   wrangler secret put INTERNAL_SHARED_SECRET
+   wrangler secret put CLERK_ALLOWED_EMAIL
+   wrangler secret put CLERK_ISSUER
+   wrangler secret put CLERK_JWKS_URL
+   wrangler secret put CLERK_SECRET_KEY
+   wrangler secret put MCP_RESOURCE_URL
+   wrangler secret put ZOHO_SMTP_HOST
+   wrangler secret put ZOHO_SMTP_USERNAME
+   wrangler secret put ZOHO_SMTP_PASSWORD
+   wrangler secret put ZOHO_SMTP_FROM_NAME
+   wrangler secret put CLOUDFLARE_ACCOUNT_ID
+   wrangler secret put CLOUDFLARE_API_TOKEN
+   ```
+
+3. Set non-secret `vars` in `wrangler.jsonc` (`DOMAINS`, `EMAIL_ADDRESSES`, `CORS_ALLOWED_ORIGINS`).
+4. Ensure Docker is available (required by `wrangler deploy` to build `./Dockerfile`) and run:
+
+   ```bash
+   wrangler deploy
+   ```
+
+5. Point Cloudflare Email Routing for your domain to the `agentic-inbox-rs` Worker.
+6. Note: This binary serves the API, inbound webhook, cron, and MCP endpoints;
+   pair it with your existing React frontend (pointing at the deployed Worker URL
+   and adding its origin to `CORS_ALLOWED_ORIGINS`) if you want a browser UI.
+
+### Pre-cutover checks
+
+Before replacing production traffic, verify against a live environment:
+
+- Docker image builds and starts cleanly on Cloudflare Containers.
+- `GET /readyz` returns `200` against your Neon Postgres database.
+- Sending a test email through Cloudflare Email Routing stores the message, runs
+  `InboundPipeline`, and triggers notification delivery via SMTP.
+- Clerk login token works on `/api/mailboxes` and `/mcp` (plus `aib_live_*` key auth).
+- Cron `*/15 * * * *` reaches `/internal/cron` and dispatches scheduled digests/retries.
 
 ## License
 
