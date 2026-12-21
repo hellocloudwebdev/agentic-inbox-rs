@@ -247,6 +247,42 @@ impl NeonStore {
         Ok(())
     }
 
+    pub async fn delete_mailbox(&self, mailbox_id: &str) -> Result<bool> {
+        let id = norm_id(mailbox_id);
+        self.query("DELETE FROM emails WHERE mailbox_id = $1", vec![json!(id)])
+            .await?;
+        let resp = self
+            .query("DELETE FROM mailboxes WHERE id = $1", vec![json!(id)])
+            .await?;
+        Ok(resp.row_count.unwrap_or(0) > 0)
+    }
+
+    pub async fn count_unread(&self, mailbox_id: &str, folder: &str) -> Result<usize> {
+        let mb = norm_id(mailbox_id);
+        let resp = self
+            .query(
+                "SELECT COUNT(*) AS cnt FROM emails WHERE mailbox_id = $1 AND folder = $2 AND read = FALSE",
+                vec![json!(mb), json!(folder)],
+            )
+            .await?;
+        Ok(resp
+            .rows
+            .first()
+            .and_then(|r| i64_col(r, "cnt"))
+            .unwrap_or(0)
+            .max(0) as usize)
+    }
+
+    pub async fn mark_thread_read(&self, mailbox_id: &str, thread_id: &str) -> Result<()> {
+        let mb = norm_id(mailbox_id);
+        self.query(
+            "UPDATE emails SET read = TRUE WHERE mailbox_id = $1 AND thread_id = $2",
+            vec![json!(mb), json!(thread_id)],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn store_attachments(
         &self,
         mailbox_id: &str,

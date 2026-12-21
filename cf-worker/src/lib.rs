@@ -10,6 +10,7 @@
 //! - Stub Durable Objects (`MailboxDO`, `EmailAgent`) preserving `v1`-`v4` migrations
 
 mod ai;
+mod api_v1;
 mod auth;
 mod config;
 mod inbound_mime;
@@ -63,7 +64,7 @@ use uuid::Uuid;
 use worker::*;
 
 use ai::WorkersAiTransport;
-use auth::{extract_bearer_token, ClerkUserClient, WebCryptoJwtVerifier};
+use auth::{extract_session_token, ClerkUserClient, WebCryptoJwtVerifier};
 use config::WorkerConfig;
 use inbound_mime::parse_raw_inbound;
 use neon::NeonStore;
@@ -271,10 +272,30 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return json_ok(json!({ "ok": true, "runtime": "cloudflare-worker-rs" }));
     }
     if path == "/favicon.ico" && method == Method::Get {
+        if let Ok(assets) = env.assets("ASSETS") {
+            return assets.fetch_request(req).await;
+        }
         return Ok(Response::empty()?.with_status(204));
     }
     if path.starts_with("/internal/") {
         return json_err(403, "forbidden");
+    }
+    if path == "/api/v1/public-config" && method == Method::Get {
+        let pk = env
+            .var("CLERK_PUBLISHABLE_KEY")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        return json_ok(json!({ "clerkPublishableKey": pk }));
+    }
+
+    let is_backend_path = path == "/readyz"
+        || path == "/mcp"
+        || path.starts_with("/api/")
+        || path.starts_with("/.well-known/");
+    if !is_backend_path {
+        if let Ok(assets) = env.assets("ASSETS") {
+            return assets.fetch_request(req).await;
+        }
     }
 
     let needs_db = path == "/mcp" || path.starts_with("/api/");
@@ -301,11 +322,18 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             json_ok(serde_json::to_value(mcp::protected_resource_metadata(&ctx)).unwrap_or_default())
         }
         "/mcp" => mcp::handle_mcp(req, &ctx).await,
+        _ if path.starts_with("/api/v1/") => {
+            if let Err(resp) = require_operator(&req, &ctx).await {
+                Ok(resp)
+            } else {
+                api_v1::handle_api_v1(req, &ctx, &path, &url).await
+            }
+        }
         _ if path.starts_with("/api/") => handle_api(req, &ctx, &path, &url).await,
         _ => json_ok(json!({
             "service": "agentic-inbox-rs",
             "status": "ok",
-            "endpoints": ["/healthz", "/readyz", "/mcp", "/.well-known/oauth-protected-resource/mcp", "/api/*"]
+            "endpoints": ["/healthz", "/readyz", "/mcp", "/.well-known/oauth-protected-resource/mcp", "/api/v1/*", "/api/*"]
         })),
     }?;
 
@@ -433,12 +461,11 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
 }
 
 async fn require_operator(req: &Request, ctx: &AppContext) -> std::result::Result<String, Response> {
-    let auth_header = req.headers().get("Authorization").ok().flatten();
-    let token = extract_bearer_token(auth_header.as_deref())
-        .ok_or_else(|| error_resp(401, "missing bearer token"))?;
+    let token =
+        extract_session_token(req).ok_or_else(|| error_resp(401, "missing session token"))?;
     let claims = ctx
         .jwt
-        .verify_session_token(token)
+        .verify_session_token(&token)
         .await
         .map_err(|_| error_resp(401, "invalid session token"))?;
     let user = ctx

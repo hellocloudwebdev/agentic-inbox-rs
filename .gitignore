@@ -1,6 +1,9 @@
 /target
 cf-worker/target/
 cf-worker/build/
+frontend/node_modules/
+frontend/build/
+frontend/.react-router/
 *.rs.bk
 .DS_Store
 Thumbs.db

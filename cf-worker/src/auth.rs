@@ -257,6 +257,33 @@ pub fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
+/// Read a Clerk session token from `Authorization: Bearer ...` or the
+/// same-origin `__session` cookie sent by `@clerk/react-router`.
+pub fn extract_session_token(req: &worker::Request) -> Option<String> {
+    if let Ok(Some(auth)) = req.headers().get("Authorization") {
+        if let Some(tok) = extract_bearer_token(Some(&auth)) {
+            return Some(tok.to_string());
+        }
+    }
+    let cookie_header = req.headers().get("Cookie").ok().flatten()?;
+    for seg in cookie_header.split(';') {
+        let (k, v) = seg.split_once('=')?;
+        if k.trim() == "__session" {
+            let raw = v.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            return Some(
+                url::form_urlencoded::parse(format!("v={raw}").as_bytes())
+                    .find(|(key, _)| key == "v")
+                    .map(|(_, val)| val.into_owned())
+                    .unwrap_or_else(|| raw.to_string()),
+            );
+        }
+    }
+    None
+}
+
 fn decode_b64url(input: &str) -> Result<Vec<u8>> {
     general_purpose::URL_SAFE_NO_PAD
         .decode(input)
