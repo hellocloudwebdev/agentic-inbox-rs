@@ -1,13 +1,19 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "agentic-inbox-rs",
+  "name": "agentic-inbox",
   "main": "worker/src/index.ts",
   "compatibility_date": "2026-12-20",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
   "observability": {
     "enabled": true,
     "traces": {
       "enabled": true
     }
+  },
+  "ai": {
+    "binding": "AI"
   },
   "containers": [
     {
@@ -26,12 +32,44 @@
       {
         "name": "AGENTIC_INBOX",
         "class_name": "AgenticInboxContainer"
+      },
+      {
+        "name": "MAILBOX",
+        "class_name": "MailboxDO"
+      },
+      {
+        "name": "EMAIL_AGENT",
+        "class_name": "EmailAgent"
       }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
+      "new_sqlite_classes": [
+        "MailboxDO"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "EmailAgent"
+      ]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": [
+        "EmailMCP"
+      ]
+    },
+    {
+      "tag": "v4",
+      "deleted_classes": [
+        "EmailMCP"
+      ]
+    },
+    {
+      "tag": "v5",
       "new_sqlite_classes": [
         "AgenticInboxContainer"
       ]
@@ -44,9 +82,14 @@
   },
   "vars": {
     "PORT": "8080",
+    "CLERK_PUBLISHABLE_KEY": "pk_test_cGVhY2VmdWwtZ29ibGluLTYxMDIuY2xlcmsuYWNjb3VudHMuZGV2JA",
+    "MCP_RESOURCE_URL": "https://agentic-inbox.hellocloud-webdev.workers.dev/mcp",
+    "CLERK_ALLOWED_EMAIL": "hellocloud.webdev@gmail.com",
+    "DOMAINS": "neerajsingh.me",
+    "EMAIL_ADDRESSES": [],
+    "ZOHO_SMTP_HOST": "smtp.zoho.in",
     "ZOHO_SMTP_PORT": "587",
-    "DOMAINS": "",
-    "EMAIL_ADDRESSES": "",
-    "CORS_ALLOWED_ORIGINS": ""
+    "ZOHO_SMTP_USERNAME": "mail@neerajsingh.me",
+    "ZOHO_SMTP_FROM_NAME": "Neeraj Singh"
   }
 }

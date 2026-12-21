@@ -2,18 +2,23 @@ import { DurableObject } from "cloudflare:workers";
 
 export interface Env {
   AGENTIC_INBOX: DurableObjectNamespace<AgenticInboxContainer>;
+  MAILBOX?: DurableObjectNamespace<MailboxDO>;
+  EMAIL_AGENT?: DurableObjectNamespace<EmailAgent>;
+  AI?: Ai;
   PORT?: string;
   DATABASE_URL: string;
   LLM_ENCRYPTION_KEY: string;
-  WEBHOOK_SIGNING_SECRET: string;
-  INTERNAL_SHARED_SECRET: string;
+  WEBHOOK_SIGNING_SECRET?: string;
+  INTERNAL_SHARED_SECRET?: string;
   CLERK_ALLOWED_EMAIL: string;
+  CLERK_PUBLISHABLE_KEY?: string;
+  CLERK_JWT_KEY?: string;
   MCP_RESOURCE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
   CLERK_SECRET_KEY?: string;
   DOMAINS?: string;
-  EMAIL_ADDRESSES?: string;
+  EMAIL_ADDRESSES?: string | string[];
   ZOHO_SMTP_HOST?: string;
   ZOHO_SMTP_PORT?: string;
   ZOHO_SMTP_USERNAME?: string;
@@ -30,6 +35,9 @@ const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 const READY_TIMEOUT_MS = 45_000;
 const READY_POLL_MS = 250;
 const MAX_INBOUND_BYTES = 10 * 1024 * 1024;
+const WEBHOOK_SUBKEY_LABEL = "agentic-inbox:webhook-signing:v1";
+const INTERNAL_SUBKEY_LABEL = "agentic-inbox:internal-cron:v1";
+
 const FORWARDED_ENV_KEYS: ReadonlyArray<keyof Env> = [
   "PORT",
   "DATABASE_URL",
@@ -37,6 +45,8 @@ const FORWARDED_ENV_KEYS: ReadonlyArray<keyof Env> = [
   "WEBHOOK_SIGNING_SECRET",
   "INTERNAL_SHARED_SECRET",
   "CLERK_ALLOWED_EMAIL",
+  "CLERK_PUBLISHABLE_KEY",
+  "CLERK_JWT_KEY",
   "MCP_RESOURCE_URL",
   "CLERK_ISSUER",
   "CLERK_JWKS_URL",
@@ -60,6 +70,8 @@ function buildContainerEnv(env: Env): Record<string, string> {
     const value = env[key];
     if (typeof value === "string" && value.length > 0) {
       out[key] = value;
+    } else if (Array.isArray(value)) {
+      out[key] = JSON.stringify(value);
     }
   }
   if (!out.PORT) {
@@ -75,6 +87,33 @@ function toHex(bytes: ArrayBuffer): string {
     hex += view[i].toString(16).padStart(2, "0");
   }
   return hex;
+}
+
+async function deriveSubkeyHex(masterSecret: string, label: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(masterSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(label));
+  return toHex(sig);
+}
+
+async function resolveWebhookSecret(env: Env): Promise<string> {
+  if (env.WEBHOOK_SIGNING_SECRET && env.WEBHOOK_SIGNING_SECRET.length > 0) {
+    return env.WEBHOOK_SIGNING_SECRET;
+  }
+  return deriveSubkeyHex(env.LLM_ENCRYPTION_KEY, WEBHOOK_SUBKEY_LABEL);
+}
+
+async function resolveInternalSecret(env: Env): Promise<string> {
+  if (env.INTERNAL_SHARED_SECRET && env.INTERNAL_SHARED_SECRET.length > 0) {
+    return env.INTERNAL_SHARED_SECRET;
+  }
+  return deriveSubkeyHex(env.LLM_ENCRYPTION_KEY, INTERNAL_SUBKEY_LABEL);
 }
 
 async function signWebhook(
@@ -100,6 +139,26 @@ async function signWebhook(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Preserved stub Durable Object so migration history v1-v4 stays intact and legacy SQLite data is not deleted. */
+export class MailboxDO extends DurableObject<Env> {
+  override async fetch(): Promise<Response> {
+    return new Response(JSON.stringify({ error: "legacy MailboxDO retired" }), {
+      status: 410,
+      headers: { "content-type": "application/json" },
+    });
+  }
+}
+
+/** Preserved stub Durable Object so migration history v1-v4 stays intact and legacy SQLite data is not deleted. */
+export class EmailAgent extends DurableObject<Env> {
+  override async fetch(): Promise<Response> {
+    return new Response(JSON.stringify({ error: "legacy EmailAgent retired" }), {
+      status: 410,
+      headers: { "content-type": "application/json" },
+    });
+  }
 }
 
 export class AgenticInboxContainer extends DurableObject<Env> {
@@ -185,7 +244,8 @@ export default {
     }
     const rawBytes = new Uint8Array(rawBuffer);
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const signature = await signWebhook(env.WEBHOOK_SIGNING_SECRET, timestamp, rawBytes);
+    const webhookSecret = await resolveWebhookSecret(env);
+    const signature = await signWebhook(webhookSecret, timestamp, rawBytes);
 
     const stub = getSingletonStub(env);
     const res = await stub.fetch("http://container/webhooks/inbound", {
@@ -208,10 +268,11 @@ export default {
     const stub = getSingletonStub(env);
     ctx.waitUntil(
       (async () => {
+        const internalSecret = await resolveInternalSecret(env);
         const res = await stub.fetch("http://container/internal/cron", {
           method: "POST",
           headers: {
-            authorization: `Bearer ${env.INTERNAL_SHARED_SECRET}`,
+            authorization: `Bearer ${internalSecret}`,
           },
         });
         if (!res.ok) {

@@ -151,7 +151,7 @@ tests/pipeline.rs    public-API integration tests
 ## Run
 
 ```bash
-cargo test              # unit + integration tests (129 + 4 currently)
+cargo test              # unit + integration tests (132 + 4 currently)
 cargo run --bin pipeline-demo
 ```
 
@@ -189,40 +189,37 @@ The crate now ships an optional `server` feature (enabled by default) providing 
   Email Routing raw RFC 822 forwarder (HMAC-signed), `*/15 * * * *` cron trigger,
   and external blocking of `/internal/*`.
 
-### Deployment runbook
+### Deployment runbook (reusing existing Cloudflare variables)
 
-1. Copy `.env.example` / `.dev.vars.example` for local testing (never commit real secrets).
-2. Authenticate Wrangler (`wrangler login`) and push secrets:
+`wrangler.jsonc` targets the existing **`agentic-inbox`** Worker and keeps all
+existing `vars`, secrets, `ai` binding (`AI`), and Durable Object migrations
+(`v1`–`v4` with stub exports for `MailboxDO` and `EmailAgent` so no legacy
+SQLite data is deleted; `v5` adds `AgenticInboxContainer`).
 
-   ```bash
-   wrangler secret put DATABASE_URL
-   wrangler secret put LLM_ENCRYPTION_KEY
-   wrangler secret put WEBHOOK_SIGNING_SECRET
-   wrangler secret put INTERNAL_SHARED_SECRET
-   wrangler secret put CLERK_ALLOWED_EMAIL
-   wrangler secret put CLERK_ISSUER
-   wrangler secret put CLERK_JWKS_URL
-   wrangler secret put CLERK_SECRET_KEY
-   wrangler secret put MCP_RESOURCE_URL
-   wrangler secret put ZOHO_SMTP_HOST
-   wrangler secret put ZOHO_SMTP_USERNAME
-   wrangler secret put ZOHO_SMTP_PASSWORD
-   wrangler secret put ZOHO_SMTP_FROM_NAME
-   wrangler secret put CLOUDFLARE_ACCOUNT_ID
-   wrangler secret put CLOUDFLARE_API_TOKEN
-   ```
+No new Cloudflare secrets are required beyond the existing six:
+`DATABASE_URL`, `LLM_ENCRYPTION_KEY`, `CLERK_SECRET_KEY`, `CLERK_JWT_KEY`,
+`MCP_RESOURCE_URL`, and `ZOHO_SMTP_PASSWORD`.
 
-3. Set non-secret `vars` in `wrangler.jsonc` (`DOMAINS`, `EMAIL_ADDRESSES`, `CORS_ALLOWED_ORIGINS`).
-4. Ensure Docker is available (required by `wrangler deploy` to build `./Dockerfile`) and run:
+- `WEBHOOK_SIGNING_SECRET` and `INTERNAL_SHARED_SECRET` are automatically
+  derived as domain-separated HMAC-SHA256 subkeys from `LLM_ENCRYPTION_KEY`
+  when omitted (explicit secrets override them).
+- `CLERK_ISSUER` and `CLERK_JWKS_URL` are derived from `CLERK_PUBLISHABLE_KEY`,
+  and `CLERK_JWT_KEY` is used directly for offline JWT verification when set.
+- `EMAIL_ADDRESSES` accepts both JSON arrays (`[]`) and comma-separated lists.
+
+1. Ensure Docker is available (required by `wrangler deploy` to build `./Dockerfile`) and run:
 
    ```bash
    wrangler deploy
    ```
 
-5. Point Cloudflare Email Routing for your domain to the `agentic-inbox-rs` Worker.
-6. Note: This binary serves the API, inbound webhook, cron, and MCP endpoints;
-   pair it with your existing React frontend (pointing at the deployed Worker URL
-   and adding its origin to `CORS_ALLOWED_ORIGINS`) if you want a browser UI.
+2. (Optional) Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` only if you
+   want the Rust container to call Workers AI REST API as a fallback for
+   `ProviderKind::Builtin`.
+3. Point Cloudflare Email Routing for your domain to the `agentic-inbox` Worker.
+4. Note: This binary serves the API, inbound webhook, cron, and MCP endpoints;
+   pair it with a React frontend (e.g. from the `backup/ts-react` branch,
+   adding its origin to `CORS_ALLOWED_ORIGINS`) if you want a browser UI.
 
 ### Pre-cutover checks
 

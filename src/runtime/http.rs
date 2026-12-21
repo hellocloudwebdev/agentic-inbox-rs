@@ -1303,6 +1303,7 @@ mod tests {
                 mcp_resource_url: "https://inbox.example.com/mcp".into(),
                 clerk_issuer: Some("https://clerk.example.com".into()),
                 clerk_jwks_url: Some("https://clerk.example.com/.well-known/jwks.json".into()),
+                clerk_jwt_key: None,
                 clerk_secret_key: Some(SecretString::new("sk_test_dummy")),
                 clerk_allowed_email: "owner@example.com".into(),
                 domains: vec!["example.com".into()],

@@ -1,9 +1,14 @@
 //! Environment-driven server configuration matching upstream variable names.
 
+use base64::{engine::general_purpose, Engine as _};
+
 use crate::{
     error::{Error, Result},
     secrets::SecretString,
 };
+
+pub const WEBHOOK_SUBKEY_LABEL: &str = "agentic-inbox:webhook-signing:v1";
+pub const INTERNAL_SUBKEY_LABEL: &str = "agentic-inbox:internal-cron:v1";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -15,6 +20,7 @@ pub struct ServerConfig {
     pub mcp_resource_url: String,
     pub clerk_issuer: Option<String>,
     pub clerk_jwks_url: Option<String>,
+    pub clerk_jwt_key: Option<SecretString>,
     pub clerk_secret_key: Option<SecretString>,
     pub clerk_allowed_email: String,
     pub domains: Vec<String>,
@@ -60,21 +66,43 @@ impl ServerConfig {
 
         let database_url = SecretString::new(required("DATABASE_URL")?);
         let llm_encryption_key = SecretString::new(required("LLM_ENCRYPTION_KEY")?);
-        let webhook_signing_secret = SecretString::new(required("WEBHOOK_SIGNING_SECRET")?);
-        let internal_shared_secret = SecretString::new(required("INTERNAL_SHARED_SECRET")?);
+        // Validate key format early at boot rather than on first LLM request.
+        let _ = crate::secrets::encrypt_aes_gcm("boot-check", &llm_encryption_key)?;
+
+        // Reuse existing Cloudflare secrets when explicit signing/cron secrets
+        // are omitted by deriving domain-separated HMAC subkeys from LLM_ENCRYPTION_KEY.
+        let webhook_signing_secret = optional("WEBHOOK_SIGNING_SECRET")
+            .map(SecretString::new)
+            .unwrap_or_else(|| {
+                SecretString::new(super::auth::derive_subkey_hex(
+                    llm_encryption_key.expose(),
+                    WEBHOOK_SUBKEY_LABEL,
+                ))
+            });
+        let internal_shared_secret = optional("INTERNAL_SHARED_SECRET")
+            .map(SecretString::new)
+            .unwrap_or_else(|| {
+                SecretString::new(super::auth::derive_subkey_hex(
+                    llm_encryption_key.expose(),
+                    INTERNAL_SUBKEY_LABEL,
+                ))
+            });
         let clerk_allowed_email = required("CLERK_ALLOWED_EMAIL")?;
         let mcp_resource_url =
             optional("MCP_RESOURCE_URL").unwrap_or_else(|| "http://localhost:8080/mcp".into());
 
-        // Validate key format early at boot rather than on first LLM request.
-        let _ = crate::secrets::encrypt_aes_gcm("boot-check", &llm_encryption_key)?;
-
-        let clerk_issuer = optional("CLERK_ISSUER");
+        let clerk_publishable_key = optional("CLERK_PUBLISHABLE_KEY");
+        let clerk_issuer = optional("CLERK_ISSUER").or_else(|| {
+            clerk_publishable_key
+                .as_deref()
+                .and_then(derive_clerk_issuer_from_publishable_key)
+        });
         let clerk_jwks_url = optional("CLERK_JWKS_URL").or_else(|| {
             clerk_issuer
                 .as_deref()
                 .map(|iss| format!("{}/.well-known/jwks.json", iss.trim_end_matches('/')))
         });
+        let clerk_jwt_key = optional("CLERK_JWT_KEY").map(SecretString::new);
         let clerk_secret_key = optional("CLERK_SECRET_KEY").map(SecretString::new);
 
         let domains = optional("DOMAINS")
@@ -85,11 +113,8 @@ impl ServerConfig {
             .collect();
 
         let email_addresses = optional("EMAIL_ADDRESSES")
-            .unwrap_or_default()
-            .split(',')
-            .map(|a| a.trim().to_ascii_lowercase())
-            .filter(|a| !a.is_empty())
-            .collect();
+            .map(|raw| parse_email_addresses(&raw))
+            .unwrap_or_default();
 
         let smtp_port = optional("ZOHO_SMTP_PORT")
             .as_deref()
@@ -119,6 +144,7 @@ impl ServerConfig {
             mcp_resource_url,
             clerk_issuer,
             clerk_jwks_url,
+            clerk_jwt_key,
             clerk_secret_key,
             clerk_allowed_email,
             domains,
@@ -146,5 +172,92 @@ impl ServerConfig {
             .clone()
             .or_else(|| self.domains.first().map(|d| format!("mail@{d}")))
             .unwrap_or_else(|| "notifications@localhost".into())
+    }
+}
+
+/// Accept either upstream's JSON array (`["a@b.com"]` or `[]`) or a
+/// comma-separated string (`a@b.com,b@c.com`).
+pub fn parse_email_addresses(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return items
+                .into_iter()
+                .map(|a| a.trim().to_ascii_lowercase())
+                .filter(|a| !a.is_empty())
+                .collect();
+        }
+    }
+    trimmed
+        .split(',')
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
+/// Decode Clerk's publishable key (`pk_test_...` / `pk_live_...`) into its
+/// HTTPS Frontend API issuer URL (e.g. `https://example.clerk.accounts.dev`).
+pub fn derive_clerk_issuer_from_publishable_key(pk: &str) -> Option<String> {
+    let trimmed = pk.trim();
+    let encoded = trimmed
+        .strip_prefix("pk_test_")
+        .or_else(|| trimmed.strip_prefix("pk_live_"))?;
+    let padded = match encoded.len() % 4 {
+        2 => format!("{encoded}=="),
+        3 => format!("{encoded}="),
+        _ => encoded.to_string(),
+    };
+    let bytes = general_purpose::STANDARD
+        .decode(&padded)
+        .or_else(|_| general_purpose::URL_SAFE.decode(&padded))
+        .ok()?;
+    let host = String::from_utf8(bytes)
+        .ok()?
+        .trim()
+        .trim_end_matches('$')
+        .trim_end_matches('/')
+        .to_string();
+    if host.is_empty()
+        || host.contains('/')
+        || host.contains(' ')
+        || host.contains('?')
+        || host.contains('#')
+    {
+        return None;
+    }
+    Some(format!("https://{host}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_email_addresses_as_json_array_or_csv() {
+        assert_eq!(parse_email_addresses("[]"), Vec::<String>::new());
+        assert_eq!(
+            parse_email_addresses(r#"["Alice@Example.com", "  bob@example.com  "]"#),
+            vec!["alice@example.com", "bob@example.com"]
+        );
+        assert_eq!(
+            parse_email_addresses("A@Example.com, b@example.com"),
+            vec!["a@example.com", "b@example.com"]
+        );
+    }
+
+    #[test]
+    fn derives_clerk_issuer_from_publishable_key() {
+        let pk = format!(
+            "pk_test_{}",
+            general_purpose::STANDARD.encode("peaceful-goblin-6102.clerk.accounts.dev$")
+        );
+        assert_eq!(
+            derive_clerk_issuer_from_publishable_key(&pk).as_deref(),
+            Some("https://peaceful-goblin-6102.clerk.accounts.dev")
+        );
+        assert!(derive_clerk_issuer_from_publishable_key("not-a-key").is_none());
     }
 }

@@ -1,17 +1,15 @@
 # Copy to .dev.vars for local wrangler dev (never commit .dev.vars)
+# Matches existing Cloudflare secrets on the `agentic-inbox` Worker.
 DATABASE_URL=postgres://user:password@ep-example.neon.tech/neondb?sslmode=require
 LLM_ENCRYPTION_KEY=
-WEBHOOK_SIGNING_SECRET=
-INTERNAL_SHARED_SECRET=
-CLERK_ALLOWED_EMAIL=owner@example.com
-CLERK_ISSUER=https://your-instance.clerk.accounts.dev
-CLERK_JWKS_URL=https://your-instance.clerk.accounts.dev/.well-known/jwks.json
+CLERK_JWT_KEY=
 CLERK_SECRET_KEY=
-MCP_RESOURCE_URL=http://localhost:8787/mcp
-ZOHO_SMTP_HOST=smtp.zoho.in
-ZOHO_SMTP_PORT=587
-ZOHO_SMTP_USERNAME=owner@example.com
 ZOHO_SMTP_PASSWORD=
-ZOHO_SMTP_FROM_NAME=Agentic Inbox
-CLOUDFLARE_ACCOUNT_ID=
-CLOUDFLARE_API_TOKEN=
+
+# Optional overrides (auto-derived from LLM_ENCRYPTION_KEY / CLERK_PUBLISHABLE_KEY if omitted):
+# WEBHOOK_SIGNING_SECRET=
+# INTERNAL_SHARED_SECRET=
+# CLERK_ISSUER=
+# CLERK_JWKS_URL=
+# CLOUDFLARE_ACCOUNT_ID=
+# CLOUDFLARE_API_TOKEN=

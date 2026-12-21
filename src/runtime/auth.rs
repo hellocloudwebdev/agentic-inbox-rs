@@ -50,6 +50,7 @@ struct JwksCacheEntry {
 pub struct ClerkJwksVerifier {
     jwks_url: Option<String>,
     expected_issuer: Option<String>,
+    jwt_key_pem: Option<String>,
     client: reqwest::Client,
     cache: Arc<RwLock<Option<JwksCacheEntry>>>,
 }
@@ -57,7 +58,8 @@ pub struct ClerkJwksVerifier {
 impl std::fmt::Debug for ClerkJwksVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClerkJwksVerifier")
-            .field("configured", &self.jwks_url.is_some())
+            .field("configured", &self.is_configured())
+            .field("has_jwt_key", &self.jwt_key_pem.is_some())
             .field("expected_issuer", &self.expected_issuer)
             .finish()
     }
@@ -74,13 +76,23 @@ impl ClerkJwksVerifier {
         Self {
             jwks_url,
             expected_issuer,
+            jwt_key_pem: None,
             client,
             cache: Arc::new(RwLock::new(None)),
         }
     }
 
+    /// Attach an optional static PEM public key (`CLERK_JWT_KEY`) so tokens
+    /// verify without fetching JWKS, matching upstream Cloudflare secrets.
+    pub fn with_jwt_key(mut self, pem: Option<String>) -> Self {
+        self.jwt_key_pem = pem
+            .map(|raw| raw.replace("\\n", "\n").trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
     pub fn is_configured(&self) -> bool {
-        self.jwks_url.is_some()
+        self.jwks_url.is_some() || self.jwt_key_pem.is_some()
     }
 
     async fn fetch_jwks(&self) -> Result<JwkSet> {
@@ -150,7 +162,7 @@ impl ClerkJwksVerifier {
     {
         if !self.is_configured() {
             return Err(Error::config(
-                "Clerk JWKS verification is not configured (set CLERK_ISSUER or CLERK_JWKS_URL)",
+                "Clerk JWT verification is not configured (set CLERK_JWT_KEY, CLERK_PUBLISHABLE_KEY, CLERK_ISSUER, or CLERK_JWKS_URL)",
             ));
         }
         let header = decode_header(token).map_err(|_| auth_error("malformed JWT header"))?;
@@ -159,14 +171,6 @@ impl ClerkJwksVerifier {
             Algorithm::ES256 => Algorithm::ES256,
             _ => return Err(auth_error("unsupported JWT signing algorithm")),
         };
-        let kid = header
-            .kid
-            .as_deref()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or_else(|| auth_error("JWT header missing kid"))?;
-        let jwk = self.find_jwk(kid).await?;
-        let decoding_key = DecodingKey::from_jwk(&jwk)
-            .map_err(|_| auth_error("invalid JWK material for token verification"))?;
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = true;
@@ -181,6 +185,32 @@ impl ClerkJwksVerifier {
         {
             validation.set_issuer(&[iss]);
         }
+
+        // Prefer static CLERK_JWT_KEY PEM when configured (matches existing Cloudflare secret).
+        if let Some(pem) = self.jwt_key_pem.as_deref() {
+            let static_key = match alg {
+                Algorithm::RS256 => DecodingKey::from_rsa_pem(pem.as_bytes()),
+                Algorithm::ES256 => DecodingKey::from_ec_pem(pem.as_bytes()),
+                _ => unreachable!(),
+            };
+            if let Ok(decoding_key) = static_key {
+                if let Ok(data) = decode::<T>(token, &decoding_key, &validation) {
+                    return Ok(data.claims);
+                }
+                if self.jwks_url.is_none() {
+                    return Err(auth_error("JWT signature or claims validation failed"));
+                }
+            }
+        }
+
+        let kid = header
+            .kid
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| auth_error("JWT header missing kid"))?;
+        let jwk = self.find_jwk(kid).await?;
+        let decoding_key = DecodingKey::from_jwk(&jwk)
+            .map_err(|_| auth_error("invalid JWK material for token verification"))?;
 
         let data = decode::<T>(token, &decoding_key, &validation)
             .map_err(|_| auth_error("JWT signature or claims validation failed"))?;
@@ -379,6 +409,22 @@ fn is_safe_clerk_user_id(user_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Derive a domain-separated 256-bit HMAC subkey (lowercase hex) from a
+/// master secret so existing Cloudflare deployments do not need extra secrets
+/// beyond `LLM_ENCRYPTION_KEY`.
+pub fn derive_subkey_hex(master_secret: &str, label: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(master_secret.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    mac.update(label.as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 /// Verify an inbound webhook HMAC-SHA256 signature computed over
 /// `"{timestamp}.{raw_body}"` with a ±300 s replay window. Accepts an optional
 /// `sha256=` prefix on the hex signature header.
@@ -563,6 +609,19 @@ mod tests {
         assert!(!verify_shared_secret(Some("Bearer s3cr3t2"), "s3cr3t"));
         assert!(!verify_shared_secret(None, "s3cr3t"));
         assert!(!verify_shared_secret(Some("Bearer "), ""));
+    }
+
+    #[test]
+    fn derive_subkey_hex_is_deterministic_and_domain_separated() {
+        let a = derive_subkey_hex("master", "agentic-inbox:webhook-signing:v1");
+        let b = derive_subkey_hex("master", "agentic-inbox:internal-cron:v1");
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            derive_subkey_hex("master", "agentic-inbox:webhook-signing:v1")
+        );
     }
 
     #[test]

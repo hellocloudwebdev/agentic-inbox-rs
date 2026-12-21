@@ -158,7 +158,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_config.clone(),
     ));
 
-    let jwks = ClerkJwksVerifier::new(config.clerk_jwks_url.clone(), config.clerk_issuer.clone());
+    let jwks = ClerkJwksVerifier::new(config.clerk_jwks_url.clone(), config.clerk_issuer.clone())
+        .with_jwt_key(
+            config
+                .clerk_jwt_key
+                .as_ref()
+                .map(|k| k.expose().to_string()),
+        );
     let clerk_users = ClerkUserClient::new(config.clerk_secret_key.clone());
     let mcp_auth = Arc::new(McpAuthenticator::new(store_arc));
 
