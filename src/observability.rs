@@ -26,7 +26,8 @@ pub struct Decision {
 }
 
 /// Pluggable metrics sink. `record_duration` takes milliseconds.
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait Metrics: Send + Sync + std::fmt::Debug {
     async fn counter(&self, name: &str, value: u64);
     async fn duration_ms(&self, name: &str, value: u64);
@@ -71,7 +72,8 @@ impl InMemoryMetrics {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl Metrics for InMemoryMetrics {
     async fn counter(&self, name: &str, value: u64) {
         *self
@@ -102,7 +104,8 @@ impl Metrics for InMemoryMetrics {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl Metrics for () {
     async fn counter(&self, _name: &str, _value: u64) {}
     async fn duration_ms(&self, _name: &str, _value: u64) {}

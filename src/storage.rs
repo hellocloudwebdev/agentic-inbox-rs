@@ -97,11 +97,7 @@ impl Email {
 /// Small UTC timestamp helper returning RFC3339-like seconds. We avoid pulling
 /// a date crate into the core crate; deployments can supply their own clock.
 pub fn now_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    unix_to_rfc3339(secs)
+    unix_to_rfc3339(crate::clock::now_unix_secs())
 }
 
 /// Format a Unix timestamp as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -262,7 +258,8 @@ pub struct SkillResource {
     pub media_type: Option<String>,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait SettingsStore: Send + Sync + std::fmt::Debug {
     async fn llm_config(&self) -> Result<LlmConfig>;
     async fn set_llm_config(&self, config: &LlmConfig) -> Result<()>;
@@ -271,7 +268,8 @@ pub trait SettingsStore: Send + Sync + std::fmt::Debug {
     async fn mailbox_settings(&self, mailbox_id: &str) -> Result<Option<Value>>;
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait MailboxStore: Send + Sync + std::fmt::Debug {
     async fn list_emails(
         &self,
@@ -321,7 +319,8 @@ pub trait MailboxStore: Send + Sync + std::fmt::Debug {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait ConversationStore: Send + Sync + std::fmt::Debug {
     async fn messages(&self, conversation_id: &str) -> Result<Vec<ConversationMessage>>;
     async fn append(&self, conversation_id: &str, messages: Vec<ConversationMessage>)
@@ -363,7 +362,7 @@ struct MemoryState {
     emails: HashMap<String, HashMap<String, Email>>,
     processed_inbound: HashSet<(String, String)>,
     conversations: HashMap<String, Vec<ConversationMessage>>,
-    llm_events: HashMap<String, Vec<std::time::Instant>>,
+    llm_events: HashMap<String, Vec<crate::clock::Instant>>,
 }
 
 /// Single store implementing every trait, guarded by an async RW lock.
@@ -422,7 +421,7 @@ impl InMemoryStore {
             .insert(key.to_string(), value);
     }
 
-    fn prune(events: &mut Vec<std::time::Instant>) {
+    fn prune(events: &mut Vec<crate::clock::Instant>) {
         // `Instant - Duration` can overflow if the process has been running for
         // less than an hour; elapsed() has no such pitfall.
         let window = std::time::Duration::from_secs(3600);
@@ -446,7 +445,8 @@ impl InMemoryStore {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl SettingsStore for InMemoryStore {
     async fn llm_config(&self) -> Result<LlmConfig> {
         let state = self.state.read().await;
@@ -486,7 +486,8 @@ impl SettingsStore for InMemoryStore {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl MailboxStore for InMemoryStore {
     async fn list_emails(
         &self,
@@ -676,7 +677,7 @@ impl MailboxStore for InMemoryStore {
                 "LLM rate limit reached ({LLM_LIMIT_PER_HOUR}/hour)"
             )));
         }
-        events.push(std::time::Instant::now());
+        events.push(crate::clock::Instant::now());
         Ok(None)
     }
 
@@ -701,7 +702,8 @@ impl MailboxStore for InMemoryStore {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl ConversationStore for InMemoryStore {
     async fn messages(&self, conversation_id: &str) -> Result<Vec<ConversationMessage>> {
         Ok(self

@@ -468,7 +468,8 @@ impl Default for McpOAuthConfig {
 /// Host-side signature verification. Implementations must validate the token
 /// signature and issuer (for example Clerk JWKS); this crate deliberately does
 /// not carry a JWT/RSA dependency for a provider-specific endpoint.
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait AccessTokenVerifier: Send + Sync + std::fmt::Debug {
     async fn verify(&self, token: &str) -> Result<AccessTokenClaims>;
 }
@@ -486,7 +487,8 @@ impl StaticAccessTokenVerifier {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AccessTokenVerifier for StaticAccessTokenVerifier {
     async fn verify(&self, _token: &str) -> Result<AccessTokenClaims> {
         Ok(self.claims.clone())

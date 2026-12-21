@@ -189,37 +189,36 @@ The crate now ships an optional `server` feature (enabled by default) providing 
   Email Routing raw RFC 822 forwarder (HMAC-signed), `*/15 * * * *` cron trigger,
   and external blocking of `/internal/*`.
 
-### Deployment runbook (reusing existing Cloudflare variables)
+### Deployment runbook (Cloudflare Workers Free plan — Rust WASM + Neon HTTP)
 
-`wrangler.jsonc` targets the existing **`agentic-inbox`** Worker and keeps all
-existing `vars`, secrets, `ai` binding (`AI`), and Durable Object migrations
-(`v1`–`v4` with stub exports for `MailboxDO` and `EmailAgent` so no legacy
-SQLite data is deleted; `v5` adds `AgenticInboxContainer`).
+`wrangler.jsonc` deploys the native Rust Worker in `cf-worker/` (`worker = "0.9"`,
+`wasm32-unknown-unknown`, **~966 KiB gzipped**, no Containers or Docker required)
+directly onto the existing **`agentic-inbox`** Worker while keeping all existing
+`vars`, secrets, `ai` binding (`AI`), and Durable Object migrations (`v1`–`v4`
+with stub exports for `MailboxDO` and `EmailAgent` so no legacy SQLite data is
+deleted).
 
-No new Cloudflare secrets are required beyond the existing six:
-`DATABASE_URL`, `LLM_ENCRYPTION_KEY`, `CLERK_SECRET_KEY`, `CLERK_JWT_KEY`,
-`MCP_RESOURCE_URL`, and `ZOHO_SMTP_PASSWORD`.
+- **Database:** Neon Postgres over HTTPS (`/sql`) using existing `DATABASE_URL`.
+- **AI:** Native Workers AI binding (`env.AI`) for `ProviderKind::Builtin` plus
+  external OpenAI/Anthropic/OpenAI-compatible providers from Neon `llm.config`.
+- **Auth:** Web Crypto (`crypto.subtle`) RS256/ES256 JWT verification using
+  existing `CLERK_JWT_KEY` (with JWKS fallback derived from `CLERK_PUBLISHABLE_KEY`).
+- **SMTP:** Cloudflare Workers TCP sockets (`cloudflare:sockets`) with STARTTLS
+  (587) / implicit TLS (465) using existing `ZOHO_SMTP_*` vars/secrets.
+- **No new Cloudflare secrets required.**
 
-- `WEBHOOK_SIGNING_SECRET` and `INTERNAL_SHARED_SECRET` are automatically
-  derived as domain-separated HMAC-SHA256 subkeys from `LLM_ENCRYPTION_KEY`
-  when omitted (explicit secrets override them).
-- `CLERK_ISSUER` and `CLERK_JWKS_URL` are derived from `CLERK_PUBLISHABLE_KEY`,
-  and `CLERK_JWT_KEY` is used directly for offline JWT verification when set.
-- `EMAIL_ADDRESSES` accepts both JSON arrays (`[]`) and comma-separated lists.
+Build & deploy:
 
-1. Ensure Docker is available (required by `wrangler deploy` to build `./Dockerfile`) and run:
+```bash
+bash scripts/build-cf-worker.sh   # installs wasm32 target + worker-build 0.9.0 if missing
+npx wrangler deploy
+```
 
-   ```bash
-   wrangler deploy
-   ```
+Workers Builds trigger `build_command`: `bash scripts/build-cf-worker.sh`
+Workers Builds trigger `deploy_command`: `npx --yes wrangler@4.135.0 deploy`
 
-2. (Optional) Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` only if you
-   want the Rust container to call Workers AI REST API as a fallback for
-   `ProviderKind::Builtin`.
-3. Point Cloudflare Email Routing for your domain to the `agentic-inbox` Worker.
-4. Note: This binary serves the API, inbound webhook, cron, and MCP endpoints;
-   pair it with a React frontend (e.g. from the `backup/ts-react` branch,
-   adding its origin to `CORS_ALLOWED_ORIGINS`) if you want a browser UI.
+*(The optional Axum/Docker server binary `agentic-inbox-server` remains available
+for self-hosted / container deployments.)*
 
 ### Pre-cutover checks
 

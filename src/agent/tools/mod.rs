@@ -37,7 +37,8 @@ pub struct OutgoingMail {
     pub headers: HashMap<String, String>,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait MailTransport: Send + Sync + std::fmt::Debug {
     /// Deliver `mail` and return its RFC 2822 Message-ID. Return
     /// [`Error::MailAmbiguous`] if submission state is unknown (do not retry).
@@ -59,7 +60,8 @@ impl RecordingMailer {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl MailTransport for RecordingMailer {
     async fn send(&self, mail: OutgoingMail) -> Result<String> {
         let message_id = format!("<{}@local>", Uuid::new_v4());
@@ -87,7 +89,8 @@ impl ToolContext {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait Tool: Send + Sync + std::fmt::Debug {
     fn spec(&self) -> ToolSpec;
     fn capability(&self) -> Capability;
@@ -302,7 +305,8 @@ impl EmailTool {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl Tool for EmailTool {
     fn spec(&self) -> ToolSpec {
         self.kind.spec()

@@ -26,7 +26,8 @@ pub struct UrlPolicy {
     pub allow_private_networks: bool,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait DnsResolver: Send + Sync + std::fmt::Debug {
     async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>>;
 }
@@ -34,8 +35,10 @@ pub trait DnsResolver: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioDnsResolver;
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl DnsResolver for TokioDnsResolver {
+    #[cfg(not(target_arch = "wasm32"))]
     async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
         use tokio::net::lookup_host;
         let mut out = Vec::new();
@@ -46,6 +49,13 @@ impl DnsResolver for TokioDnsResolver {
             out.push(addr.ip());
         }
         Ok(out)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn resolve(&self, _host: &str) -> Result<Vec<IpAddr>> {
+        // Cloudflare Workers exposes no raw DNS lookup socket; literal IPs and
+        // private host suffixes are still rejected by validate_provider_url.
+        Ok(Vec::new())
     }
 }
 
@@ -66,7 +76,8 @@ impl StaticDnsResolver {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl DnsResolver for StaticDnsResolver {
     async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
         let key = host.trim_end_matches('.').to_ascii_lowercase();

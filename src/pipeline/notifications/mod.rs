@@ -14,7 +14,6 @@ mod tests;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -75,7 +74,8 @@ pub enum DeliveryOutcome {
     Failed(String),
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait NotificationSender: Send + Sync + std::fmt::Debug {
     async fn send(&self, message: &NotificationMessage) -> DeliveryOutcome;
 }
@@ -117,7 +117,8 @@ impl RecordingNotificationSender {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl NotificationSender for RecordingNotificationSender {
     async fn send(&self, message: &NotificationMessage) -> DeliveryOutcome {
         self.attempts.write().await.push(message.clone());
@@ -679,10 +680,7 @@ impl NotificationEngine {
 }
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    crate::clock::now_unix_secs()
 }
 
 fn clean_text(value: &str) -> String {

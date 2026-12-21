@@ -23,6 +23,7 @@
 //! [`agent::AgentRunner`] for chat, and [`llm::RoleRouter`] for model routing.
 
 pub mod agent;
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod llm;

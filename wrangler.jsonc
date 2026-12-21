@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "agentic-inbox",
-  "main": "worker/src/index.ts",
+  "main": "cf-worker/build/index.js",
   "compatibility_date": "2026-12-20",
   "compatibility_flags": [
     "nodejs_compat"
@@ -15,24 +15,8 @@
   "ai": {
     "binding": "AI"
   },
-  "containers": [
-    {
-      "class_name": "AgenticInboxContainer",
-      "scheduling_policy": "default",
-      "image": "./Dockerfile",
-      "instance_type": "basic",
-      "max_instances": 1,
-      "observability": {
-        "enabled": true
-      }
-    }
-  ],
   "durable_objects": {
     "bindings": [
-      {
-        "name": "AGENTIC_INBOX",
-        "class_name": "AgenticInboxContainer"
-      },
       {
         "name": "MAILBOX",
         "class_name": "MailboxDO"
@@ -67,12 +51,6 @@
       "deleted_classes": [
         "EmailMCP"
       ]
-    },
-    {
-      "tag": "v5",
-      "new_sqlite_classes": [
-        "AgenticInboxContainer"
-      ]
     }
   ],
   "triggers": {
@@ -81,7 +59,6 @@
     ]
   },
   "vars": {
-    "PORT": "8080",
     "CLERK_PUBLISHABLE_KEY": "pk_test_cGVhY2VmdWwtZ29ibGluLTYxMDIuY2xlcmsuYWNjb3VudHMuZGV2JA",
     "MCP_RESOURCE_URL": "https://agentic-inbox.hellocloud-webdev.workers.dev/mcp",
     "CLERK_ALLOWED_EMAIL": "hellocloud.webdev@gmail.com",

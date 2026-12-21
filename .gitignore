@@ -1,4 +1,6 @@
 /target
+cf-worker/target/
+cf-worker/build/
 *.rs.bk
 .DS_Store
 Thumbs.db

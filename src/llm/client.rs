@@ -1,18 +1,14 @@
 //! Model transport: HTTP providers plus a scriptable mock for tests.
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use reqwest::{redirect::Policy, Url};
+use reqwest::Url;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::{
+    clock::Instant,
     config::{LlmProvider, ProviderKind},
     error::{Error, Result, RetryClass},
     secrets::SecretString,
@@ -27,9 +23,11 @@ use super::types::{Completion, CompletionRequest, Role, ToolCall};
 const VALIDATED_URL_TTL: Duration = Duration::from_secs(60);
 const MAX_VALIDATED_URLS: usize = 128;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait ModelTransport: Send + Sync + std::fmt::Debug {
     /// Execute one completion against a specific provider with an already
     /// resolved credential. The router handles timeouts, retries and fallback.
@@ -84,24 +82,35 @@ impl HttpTransport {
         .await?;
         let url = Url::parse(parsed.as_str())
             .map_err(|e| Error::UnsafeUrl(format!("validated URL could not be parsed: {e}")))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::UnsafeUrl("validated URL has no host".into()))?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 443)).collect();
-        // No redirects and pinned resolved addresses: prevent both redirect
-        // credential leaks and DNS-rebinding TOCTOU windows.
-        let mut builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(HTTP_CONNECT_TIMEOUT);
-        if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(&host, &addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| Error::Config(format!("failed to build HTTP client: {e}")))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let client = {
+            let host = url
+                .host_str()
+                .ok_or_else(|| Error::UnsafeUrl("validated URL has no host".into()))?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let addrs: Vec<std::net::SocketAddr> = ips
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, 443))
+                .collect();
+            // No redirects and pinned resolved addresses: prevent both redirect
+            // credential leaks and DNS-rebinding TOCTOU windows.
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(HTTP_CONNECT_TIMEOUT);
+            if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+                builder = builder.resolve_to_addrs(&host, &addrs);
+            }
+            builder
+                .build()
+                .map_err(|e| Error::Config(format!("failed to build HTTP client: {e}")))?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let client = {
+            let _ = ips;
+            reqwest::Client::new()
+        };
         let mut cache = self.validated.write().await;
         if cache.len() >= MAX_VALIDATED_URLS {
             let now = Instant::now();
@@ -122,6 +131,7 @@ impl HttpTransport {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn read_body_bounded(
     mut response: reqwest::Response,
     provider: &LlmProvider,
@@ -160,7 +170,44 @@ async fn read_body_bounded(
     })
 }
 
-#[async_trait]
+#[cfg(target_arch = "wasm32")]
+async fn read_body_bounded(
+    response: reqwest::Response,
+    provider: &LlmProvider,
+    model: &str,
+    status: u16,
+) -> Result<String> {
+    let bytes = response.bytes().await.map_err(|e| {
+        provider_error(
+            provider,
+            model,
+            format!("response read failed: {}", redact(&e.to_string())),
+            Some(status),
+            RetryClass::Transient,
+        )
+    })?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(provider_error(
+            provider,
+            model,
+            format!("provider response exceeded {MAX_RESPONSE_BYTES} bytes"),
+            Some(status),
+            RetryClass::Permanent,
+        ));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|e| {
+        provider_error(
+            provider,
+            model,
+            format!("invalid UTF-8 response: {}", redact(&e.to_string())),
+            Some(status),
+            RetryClass::Permanent,
+        )
+    })
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl ModelTransport for HttpTransport {
     async fn complete(
         &self,
@@ -788,7 +835,8 @@ impl MockTransport {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl ModelTransport for MockTransport {
     async fn complete(
         &self,

@@ -1,14 +1,11 @@
 //! Config cache, circuit breakers and the role-based fallback router.
 
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
+    clock::{self, Instant},
     config::{AgentConfig, LlmConfig, LlmRole},
     error::{AttemptFailure, Error, Result, RetryClass},
     observability::{Decision, Metrics},
@@ -333,7 +330,7 @@ impl RoleRouter {
                 None => configured_timeout,
             };
             let started = Instant::now();
-            let outcome = tokio::time::timeout(
+            let outcome = clock::timeout(
                 timeout_duration,
                 self.transport
                     .complete(provider, api_key.as_ref(), &request),
@@ -462,7 +459,7 @@ impl RoleRouter {
                         }
                         delay = delay.min(remaining);
                     }
-                    tokio::time::sleep(delay).await;
+                    clock::sleep(delay).await;
                 }
             }
         }
